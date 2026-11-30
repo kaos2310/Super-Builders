@@ -92,6 +92,27 @@ def prepare_nova_helpers(root, plan):
     text = once(text, 'version_offset = -2815\n        compiled_version = 40000 + commit_count + version_offset',
                 'version_offset = 996\n        compiled_version = 30000 + commit_count + version_offset')
     session.write_text(text, encoding='utf-8', newline='\n')
+    session_test = session.with_name('test.py')
+    text = once(session_test.read_text(encoding='utf-8'),
+                '"DISPATCH": table + "\\n" + extract(dispatch, "ksu_supercall_handle_ioctl"),',
+                '"DISPATCH": extract(read("kernel/supercall/perm.c"), "require_load_policy_perm") + '
+                '"\\n" + table + "\\n" + extract(dispatch, "ksu_supercall_handle_ioctl"),')
+    session_test.write_text(text, encoding='utf-8', newline='\n')
+    harness = session.with_name('harness.c.in')
+    policy_mock = (Path(__file__).with_name('compat')/'nova-load-policy-host.c').read_text(encoding='utf-8')
+    text = once(harness.read_text(encoding='utf-8'), '@@DISPATCH_STUBS@@\n',
+                policy_mock + '\n@@DISPATCH_STUBS@@\n')
+    text = once(text, '        perm=true; CHECK(ksu_supercall_handle_ioctl(&normal,m->cmd,NULL)==123); perm=false;',
+                '        perm=true;\n'
+                '        if (m->cmd==KSU_IOCTL_SET_SEPOLICY) {\n'
+                '            CHECK(m->perm_check==require_load_policy_perm);\n'
+                '            CHECK(ksu_supercall_handle_ioctl(&normal,m->cmd,NULL)==-EPERM);\n'
+                '            policy_load_allowed=true;\n'
+                '        }\n'
+                '        CHECK(ksu_supercall_handle_ioctl(&normal,m->cmd,NULL)==123);\n'
+                '        policy_load_allowed=false;\n'
+                '        perm=false;')
+    harness.write_text(text, encoding='utf-8', newline='\n')
     # The original release-only macro gate runs before the functional delta.
     # Afterwards verify the independently merged header, not the old header.
     bej = helpers/f'susfs-runtime-{CODE}/release240.py'
