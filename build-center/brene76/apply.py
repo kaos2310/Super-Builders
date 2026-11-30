@@ -21,7 +21,7 @@ def apply(members,tool,expected_source,source_root):
     raw=tool.read_bytes()
     proof=json.loads((tool.parent/'SUSFS-TOOL-BUILD.json').read_text())
     if (proof.get('repository')!='https://gitlab.com/simonpunk/susfs4ksu' or
-        proof.get('pin')!='f76b81f2a6bf98e4029cc0c823c054edbec29803' or
+        proof.get('pin')!='795ea7abd1049927665d36935b546a13a9d04a4f' or
         proof.get('sha256')!=sha(raw) or proof.get('bytes')!=len(raw) or
         proof.get('target')!='aarch64-linux-android26' or
         proof.get('built_from_official_c_sources') is not True or

@@ -1,4 +1,4 @@
-"""Reviewed Nova 35102 adapter; retain the Samsung manual-hook profile.
+"""Reviewed Nova 35134 adapter; retain the Samsung manual-hook profile.
 
 This adapter is intentionally bound to one full-history source pin. It keeps
 Nova's native SELinux implementation and adds the newest SUS_PATH command to
@@ -13,20 +13,20 @@ import re
 import shutil
 import subprocess
 
-PIN = '12387d42ba056c84273bda0f0d52727599413cc3'
+PIN = '0ef923ce45609ca24a4cb505f5cef0359e0c935e'
 SOURCE_URL = 'https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git'
 TAG = 'v3.0.0-r1'
-SUSFS_PIN = 'f76b81f2a6bf98e4029cc0c823c054edbec29803'
+SUSFS_PIN = '795ea7abd1049927665d36935b546a13a9d04a4f'
 SUSFS_BASE = 'a2165b6f875b73e2f87d3c6f12814efac8de061d'
 GKI_PATCH_BASE = '9104e6b85a0c5af7b347cb2d52aeb1ff0a3b8fcb72c126422e4ac8a04576b171'
 GKI_PATCH_TARGET = 'adaed18bfa298d83c2d768f0433b7c87f418d157e88df0006d2d962dfb8f3144'
-CODE, COUNT = 35102, 4106
+CODE, COUNT = 35134, 4138
 COMPAT_BASE = '9defbe9f834aac26e70914f716a358ffae3c973e02bda2a39ca7d6c36f410b0b'
 COMPAT_NOVA = '5c3ba699fc7a1db821d3b8555218e5e67c47d0ab754606d0385de0bc0be5b3c8'
 CERT = '947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef'
 PREVIOUS_SUSFS_HEADER = 'b3de6f8bba7b0c2adf63e4fb9777ccb2dc2916790b8fd085e8723e60f6dec25d'
 SUSFS_SOURCE_HASHES = {
-    'fs/susfs.c': ('eb192f62a9ec70b0c00b0e800d5734a7e51f357bb3d001e10d1e3be9f76e9b0d', '2a8bb10bca2ad5134cd65bf02ef56863795949b1d9cbed603c380b58d9bc61bf'),
+    'fs/susfs.c': ('eb192f62a9ec70b0c00b0e800d5734a7e51f357bb3d001e10d1e3be9f76e9b0d', 'f1b98afa02dea7f512ee947307d7d514d894775762361ae4aaed817a2d554dbf'),
     'include/linux/susfs.h': ('1dbe8e9d31211bf07eacf5c28054b7f3bb27d034565b88f1ddff371c356c4dd6', '763a502a37c3ffa3807ba2cab46af31807b8bd87cccb86d12e552d0532a96573'),
     'include/linux/susfs_def.h': ('cb441cb566d009bce20c1f4ce43fa10ce3472daafd0f37e144cdf1be87b3f88e', 'e8a1cee4b41bcdce43998ae337e60fca9888b2f8bea47074fe3b3377220794d8'),
 }

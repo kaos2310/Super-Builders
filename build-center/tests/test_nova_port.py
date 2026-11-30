@@ -16,10 +16,11 @@ import runtime
 
 
 def plan():
-    return {'sukisu_family': 'nova', 'sukisu_repository': 'SukiSU-Nova/SukiSU-Nova',
-            'sukisu_commit': nova.PIN, 'sukisu_code': 35004, 'sukisu_count': 4008,
+    return {'sukisu_family': 'nova', 'sukisu_repository': 'shirkneko/SukiSU',
+            'sukisu_repository_url': nova.SOURCE_URL,
+            'sukisu_commit': nova.PIN, 'sukisu_code': nova.CODE, 'sukisu_count': nova.COUNT,
             'sukisu_version_base': 30000, 'sukisu_version_offset': 996,
-            'sukisu_version_operator': '+', 'sukisu_tag': 'v3.0.0',
+            'sukisu_version_operator': '+', 'sukisu_tag': nova.TAG,
             'susfs_commit': nova.SUSFS_PIN, 'susfs_release_base': nova.SUSFS_BASE,
             'susfs_version': 'v2.4.0', 'profile': 'S928BXXU6EZJB-EUX-android14-6.1.162'}
 
@@ -28,7 +29,7 @@ class NovaPortTests(unittest.TestCase):
     def test_exact_source_profile_required(self):
         nova.validate(plan())
         for field, wrong in [('sukisu_commit', '0'*40), ('sukisu_code', 41179),
-                             ('sukisu_count', 4009), ('sukisu_version_offset', -2815),
+                             ('sukisu_count', nova.COUNT + 1), ('sukisu_version_offset', -2815),
                              ('susfs_commit', '1'*40), ('sukisu_repository', 'unofficial/fork')]:
             candidate = dict(plan(), **{field: wrong})
             with self.subTest(field=field), self.assertRaises(RuntimeError):
@@ -55,16 +56,17 @@ class NovaPortTests(unittest.TestCase):
             original += '\n'.join(name+' := $(shell unsafe-live-fetch)' for name in settings)+'\n'
             original += ('KSU_PACKAGE_NAME ?= com.sukisu.nova\nKSU_EXPECTED_SIZE ?= 0x35c\n'
                          'KSU_EXPECTED_HASH ?= '+nova.CERT+'\n')
-            def git(*args):return (nova.PIN if args[-1]=='HEAD' and 'rev-parse' in args else '4008').encode()
+            def git(*args):
+                return (nova.PIN if args[-1]=='HEAD' and 'rev-parse' in args else str(nova.COUNT)).encode()
             target.write_text(original)
             with patch.object(nova, 'command', side_effect=git):
                 result = nova.configure(root)
                 self.assertEqual(nova.configure(root, True), result)
-                self.assertEqual(result['version'], 35004)
+                self.assertEqual(result['version'], 30000 + nova.COUNT + 996)
                 self.assertNotIn('unsafe-live-fetch', target.read_text())
                 configured = target.read_text()
                 for old, bad in [('com.sukisu.nova', 'com.sukisu.ultra'),
-                                 (nova.CERT, '0'*64), ('KSU_VERSION := 35004', 'KSU_VERSION := 41179')]:
+                                 (nova.CERT, '0'*64), (f'KSU_VERSION := {nova.CODE}', 'KSU_VERSION := 41179')]:
                     target.write_text(configured.replace(old, bad))
                     with self.assertRaises(RuntimeError):nova.configure(root, True)
                 target.write_text(configured)

@@ -15,7 +15,7 @@ from ci.versions import official_nova_repository
 
 
 # Exact reviewed input identities; refreshed source pins require a new review.
-REVIEWED_SUSFS_PIN='f76b81f2a6bf98e4029cc0c823c054edbec29803'
+REVIEWED_SUSFS_PIN='795ea7abd1049927665d36935b546a13a9d04a4f'
 REVIEWED_GUARD_HOOKS={'bin/zm-bootguard': '8d8a263beacf733facf2113ebc90d80d0a3d3b419cf2c5e5087b0056a6ee0224',
  'bin/zm-droidspaces-vfs': 'b10187e796137f2dcbc9c96289eac487d5c1341276a638a086e49271331ec169',
  'bin/zm-open-redirect': 'dc70359e8574e44ab86fedb75482025ac713479aedebcb08e0a2bfd693d68d54',
@@ -173,6 +173,11 @@ def checked_guard6(path,plan):
         if plan.get('sukisu_family')=='nova':
             _nova_identity(manifest,plan,'sukisu_version','sukisu_pin')
             _verify_design(archive,manifest,plan,'guard6/zm-3d.css','zm-susfs.css')
+            notice=plan.get('guard6_compatibility_notice')
+            if notice and (manifest.get('guard6_compatibility_notice')!=notice or
+                    any(f'id="{notice}"'.encode() not in _read(archive,page) for page in
+                        ('webroot/brene75.html','webroot/brene76.html'))):
+                raise RuntimeError('Reviewed Guard6 compatibility notice missing')
             if manifest.get('firmware')!=plan['firmware'] or manifest.get('prop_watch_native_entry')!='bin/arm64-v8a/zm-native-core':
                 raise RuntimeError('Guard6 firmware or prop-watch endpoint mismatch')
             if manifest.get('brene_version')!='0.0.76' or 'webroot/brene76.html' not in names or 'bin/zm-brene76' not in names:

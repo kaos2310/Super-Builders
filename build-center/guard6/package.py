@@ -7,7 +7,7 @@ sys.path.insert(0,str(HERE.parent))
 from ci.publish import checked_guard6
 from ci.forgejo import CODE, COUNT, PIN
 from brene76.apply import apply as apply_brene76
-SUSFS='f76b81f2a6bf98e4029cc0c823c054edbec29803'
+SUSFS='795ea7abd1049927665d36935b546a13a9d04a4f'
 HOOKS={'bin/zm-susfs-owner','bin/zm-patch-policy','bin/zm-bootguard','bin/zm-droidspaces-vfs','bin/zm-open-redirect','post-fs-data.sh','boot-completed.sh','service.sh'}
 def sha(data):return hashlib.sha256(data).hexdigest()
 
@@ -52,6 +52,19 @@ def package(helpers,plan,helper,output,susfs_tool):
     style=(HERE/'zm-3d.css').read_bytes()
     members[style_path]=style
     ui['changed_files_sha256'][style_path]=sha(style)
+    notice_id='brene-v0.0.77-zygisk-detach'
+    if plan.get('guard6_compatibility_notice')!=notice_id:
+        raise RuntimeError('Unexpected Guard6 compatibility notice identity')
+    notice=(f'<section id="{notice_id}" aria-labelledby="module-compatibility-heading">\n'
+            '<h2 id="module-compatibility-heading">Modulkompatibilität</h2>\n'
+            '<p class="muted">BRENE 0.0.77 führt <code>zygisk-detach</code> unter '
+            '„Inkompatible oder ungetestete Module“.</p>\n</section>\n')
+    for name in ('webroot/brene75.html','webroot/brene76.html'):
+        page=members[name].decode('utf-8')
+        if page.count('</nav>')!=1:
+            raise RuntimeError('Expected one Guard6 menu before compatibility information')
+        members[name]=page.replace('</nav>','</nav>\n'+notice,1).encode('utf-8')
+        ui['changed_files_sha256'][name]=sha(members[name])
     members['UI-VERIFICATION.json']=(json.dumps(ui,indent=2)+'\n').encode()
     changed=set(ui['changed_files_sha256'])|set(integration['changed_files_sha256'])|{'bin/arm64-v8a/zm-native-core','bin/zm','bin/zm-brene75','META-INF/com/google/android/update-binary'}
     preserved={}
@@ -68,7 +81,7 @@ def package(helpers,plan,helper,output,susfs_tool):
     members['module.prop']=(
         'id=meta-zeromount\nname=ZeroMount\n'
         f'version=v2.0.216-dev.guard6.13.brene76.susfs240.nova{code}.propwatchfix1.3d\n'
-        'versionCode=2026112601\nauthor=Enginex0, KAOSLAB integration\n'
+        'versionCode=2026120101\nauthor=Enginex0, KAOSLAB integration\n'
         f'description=Guard6.13, 3D WebUI, SuSFS2.4.0 und Nova {code} fuer S928BXXU6EZJB EUX.\n'
         'metamodule=1\nbanner=banner.png\n'
     ).encode()
@@ -80,6 +93,7 @@ def package(helpers,plan,helper,output,susfs_tool):
         susfs_release_base=plan['susfs_release_base'],firmware='S928BXXU6EZJB',sukisu_family='nova',brene_version='0.0.76',
         sukisu_repository=plan['sukisu_repository'],sukisu_count=plan['sukisu_count'],
         sukisu_repository_url=plan['sukisu_repository_url'],module_design=plan['module_design'],module_design_sha256=sha(style),
+        guard6_compatibility_notice=notice_id,
         brene_upstream_archive_sha256=integration['upstream_archive_sha256'],brene_integration=integration,
         private_susfs_tool_sha256=integration['private_susfs_tool_sha256'],private_susfs_tool_source_pin=SUSFS,
         original_controls_preserved=True,runtime_menu_additive=True,configuration_preserved=True,

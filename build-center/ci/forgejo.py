@@ -8,9 +8,9 @@ else:
     from versions import FORGEJO_REPOSITORY, FORGEJO_URL, identify
 
 
-PIN = "12387d42ba056c84273bda0f0d52727599413cc3"
-CODE = 35102
-COUNT = 4106
+PIN = "0ef923ce45609ca24a4cb505f5cef0359e0c935e"
+CODE = 35134
+COUNT = 4138
 TAG = "v3.0.0-r1"
 BUILT_ZYGISK_PIN = "7431f46765390125393f5763e670072b46c0eafc"
 PROFILE = "S928BXXU6EZJB-EUX-android14-6.1.162"
@@ -63,6 +63,7 @@ def resolve(source):
         "release_tag": f"s928b-ezjb-suki{CODE}-susfs{version}-{pair}",
         "profile": PROFILE, "firmware": "S928BXXU6EZJB", "manager": None,
         "module_design": "zeromount-3d",
+        "guard6_compatibility_notice": "brene-v0.0.77-zygisk-detach",
     }
 
 
