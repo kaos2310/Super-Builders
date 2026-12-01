@@ -73,6 +73,7 @@ def prepare_nova_helpers(root, plan):
         raise RuntimeError('Nova compatibility patch requires exact reviewed pre/postimages')
     compat.write_bytes(reviewed.read_bytes())
     shutil.copyfile(__file__, helpers/'_center_nova.py')
+    prepare_nova_kpm(helpers/f'sukisu-kpm-{CODE}')
     wrapper = ('from pathlib import Path\nimport sys\n'
                'sys.path.insert(0,str(Path(__file__).resolve().parent))\n'
                'from _center_nova import configure_main\nconfigure_main()\n')
@@ -157,6 +158,52 @@ def prepare_nova_helpers(root, plan):
     elif new not in text:
         raise RuntimeError('Runtime Image evidence return changed')
     runtime.write_text(text, encoding='utf-8', newline='\n')
+
+
+def prepare_nova_kpm(directory):
+    shutil.copyfile(Path(__file__).with_name('compat')/'nova-kpm-source.py',
+                    directory/'engine_source.py')
+    builder = directory/'build_and_patch.py'
+    text = builder.read_text(encoding='utf-8')
+    text = once(text, "ENGINE_PIN='1c5b608916357ac86a94cc736e235db1fac4a29d'",
+                'from engine_source import ENGINE_PIN, ENGINE_URL, SECRET_HANDLING_SHA256, restore_secret_handling')
+    text = once(text, "    archive=work/(GNU_NAME+'.tar.xz')",
+                "    restore_secret_handling(engine)\n    archive=work/(GNU_NAME+'.tar.xz')")
+    text = once(text, "'https://github.com/SukiSU-Ultra/SukiSU_KernelPatch_patch.git'", 'ENGINE_URL')
+    text = once(text, "'kernelpatch_pin':ENGINE_PIN,'gnu_archive_sha256':GNU_SHA,",
+                "'kernelpatch_pin':ENGINE_PIN,'gnu_archive_sha256':GNU_SHA,\n"
+                "            'secret_handling_sha256':SECRET_HANDLING_SHA256,")
+    builder.write_text(text, encoding='utf-8', newline='\n')
+
+    bridge = directory/'test_bridge.py'
+    text = bridge.read_text(encoding='utf-8')
+    text = once(text, 'import build_and_patch as integration\n',
+                'import build_and_patch as integration\nfrom engine_source import verify_abi_constants\n')
+    text = once(text, "    if len(left.keys()&right.keys())<6 or any(left[k]!=right[k] for k in left.keys()&right.keys()):raise RuntimeError('Native framing constants differ')",
+                '    verify_abi_constants(left, right)')
+    text = once(text, 'static long mock_truncate(const struct pt_regs *regs) {',
+                'static long mock_truncate(const struct pt_regs *regs, long length) {\n'
+                '    if (length) return -EINVAL;')
+    text = once(text, 'if (fn(&regs) != SUKISU_KPM_ABI_VERSION)',
+                'if (fn(&regs, 0) != SUKISU_KPM_ABI_VERSION)')
+    bridge.write_text(text, encoding='utf-8', newline='\n')
+
+    event = directory/'test_event.py'
+    text = event.read_text(encoding='utf-8')
+    anchor = 'static long get_module_info(const char *n,char *b,long c) {return 0;}\n'
+    text = once(text, anchor, anchor +
+                'static long get_module_commands(const char *name, char *out, int capacity) {return -EOPNOTSUPP;}\n'
+                'static long kpm_cfg_dispatch(unsigned long op, const char *name, const void *data,\n'
+                '                             unsigned long length) {return -EOPNOTSUPP;}\n')
+    event.write_text(text, encoding='utf-8', newline='\n')
+
+    verifier = directory/'verify_image.py'
+    text = verifier.read_text(encoding='utf-8')
+    anchor = "if kpm.sha(a.image)!=receipt['patched_sha256']:raise RuntimeError('Packaged KPM Image hash mismatch')"
+    text = once(text, anchor,
+                "if receipt['engine'].get('secret_handling_sha256') != kpm.SECRET_HANDLING_SHA256:\n"
+                "    raise RuntimeError('Missing KPM secret-handling proof')\n" + anchor)
+    verifier.write_text(text, encoding='utf-8', newline='\n')
 
 
 def configure(root, verify=False):

@@ -2161,7 +2161,9 @@ jobs:
           --output "$GITHUB_WORKSPACE/kpm-engine-audit" --image "$ANYKERNEL3/Image"
         cp "$GITHUB_WORKSPACE/kpm-engine-audit/KPM-IMAGE.json" "$ANYKERNEL3/SUKISU-KPM-IMAGE.json"
         cp "$GITHUB_WORKSPACE/kpm-engine-audit/KPM-ABI-TESTS.json" "$ANYKERNEL3/SUKISU-KPM-ABI.json"
-        printf '\nKPM engine: native KernelPatch 0.14.0 1c5b6089 (ABI 2), paired with SukiSU ${{ needs.resolve.outputs.code }}.\nKPM Image is transformed after compiled kernel ABI/CRC checks.\nThe exact original Image and bounded PAC-to-NOP changes are recorded in the separate KPM audit artifact.\n' >> "$ANYKERNEL3/STRICT-KMI.txt"
+        KPM_PIN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["kernelpatch_pin"][:8])' \
+          "$GITHUB_WORKSPACE/kpm-engine-audit/ENGINE-BUILD.json")
+        printf '\nKPM engine: native KernelPatch 0.14.0 %s (ABI 2), paired with SukiSU ${{ needs.resolve.outputs.code }}.\nKPM Image is transformed after compiled kernel ABI/CRC checks.\nThe exact original Image and bounded PAC-to-NOP changes are recorded in the separate KPM audit artifact.\n' "$KPM_PIN" >> "$ANYKERNEL3/STRICT-KMI.txt"
     - name: Audit and record native SUSFS v2 kernel artifact
       if: false && ('strict' == 'runtime-compat' || true)
       run: |
