@@ -368,13 +368,18 @@ def attest_sus_path(common, ksu, vmlinux, config):
             'device_runtime_tested': False}
 
 
-def test_sus_path(common, cc, work):
+def test_sus_path(common, cc, work, *, upstream_pin=SUSFS_PIN):
     """Compile actual merged consumers plus negative controls with host stubs.
 
     The stubs model inode flags, UIDs and bitmap reads; these are semantic host
     tests. Kernel compilation, RCU scheduling and device behavior remain
     separate checks, and are never inferred from this result.
     """
+    # Keep the older review fixture tied to the behavior of its source commit.
+    isolated_visible = {
+        'f76b81f2a6bf98e4029cc0c823c054edbec29803': True,
+        '795ea7abd1049927665d36935b546a13a9d04a4f': False,
+    }[upstream_pin]
     common, work = Path(common), Path(work)
     work.mkdir(parents=True, exist_ok=True)
     source = (common/'fs/susfs.c').read_text()
@@ -424,6 +429,7 @@ static bool test_bit(unsigned int bit, const unsigned long *bits) {
     return (bits[bit/(8*sizeof(unsigned long))] >> (bit%(8*sizeof(unsigned long)))) & 1UL;
 }
 '''
+    prefix += f'\n#define EXPECT_ISOLATED_VISIBLE {int(isolated_visible)}\n'
     suffix = r'''
 static void allow(struct susfs_sus_path_uid_filter_bitmap *bitmap, unsigned int uid) {
     unsigned int bit = uid - SUSFS_UID_FILTER_MIN_UID;
@@ -437,7 +443,8 @@ int main(void) {
     struct fuse_inode fi = {{&marked, &fuse}};
     unsigned int system_uids[] = {0, 1000, 9999, 100000, 109999};
     unsigned int hidden_uids[] = {10024, 19999, 20000, 110024, 210024};
-    unsigned int visible_uids[] = {10023, 110023, 210023, 90000, 190000};
+    unsigned int visible_uids[] = {10023, 110023, 210023};
+    unsigned int isolated_uids[] = {90000, 190000};
     unsigned int i;
     allow(&bitmap, 10023);
     sus_path_uid_filter_bitmap = &bitmap;
@@ -449,6 +456,10 @@ int main(void) {
     }
     for (i=0; i<sizeof(visible_uids)/sizeof(visible_uids[0]); i++) {
         caller_uid=visible_uids[i]; if (susfs_is_inode_sus_path(&inode)) return 12;
+    }
+    for (i=0; i<sizeof(isolated_uids)/sizeof(isolated_uids[0]); i++) {
+        caller_uid=isolated_uids[i];
+        if (susfs_is_inode_sus_path(&inode) == EXPECT_ISOLATED_VISIBLE) return 22;
     }
     caller_uid=10024; gate_permit=false;
     if (susfs_is_inode_sus_path(&inode)) return 13;
@@ -466,7 +477,7 @@ int main(void) {
     if (susfs_is_inode_sus_path(&inode)) return 19;
     sus_path_uid_filter_bitmap=NULL;
     if (susfs_is_uid_allowed_for_sus_path(10023)) return 20;
-    if (!susfs_is_uid_allowed_for_sus_path(90000)) return 21;
+    if (susfs_is_uid_allowed_for_sus_path(90000) != EXPECT_ISOLATED_VISIBLE) return 21;
     return 0;
 }
 '''
@@ -479,7 +490,7 @@ int main(void) {
         outcomes[name] = process.returncode
         if (process.returncode == 0) != (name == 'production'):
             raise RuntimeError('SUS_PATH semantic control failed: '+name)
-    result = {'upstream_pin': SUSFS_PIN, 'scope': 'host C semantic tests with kernel API stubs',
+    result = {'upstream_pin': upstream_pin, 'scope': 'host C semantic tests with kernel API stubs',
               'functions_sha256': {name: sha(text.encode()) for name, text in functions.items()},
               'variant_exit_codes': outcomes, 'allowlist_direction': 'selected app UIDs may see flagged paths',
               'android_user_normalization': True, 'fuse_and_regular_paths': True,

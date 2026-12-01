@@ -122,7 +122,9 @@ class NovaPortTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             common = Path(directory)/'common';(common/'fs').mkdir(parents=True)
             (common/'fs/susfs.c').write_bytes(fixture.read_bytes())
-            result = nova.test_sus_path(common, compiler, Path(directory)/'tests')
+            result = nova.test_sus_path(
+                common, compiler, Path(directory)/'tests', upstream_pin=review['upstream_pin']
+            )
         self.assertEqual(result['variant_exit_codes']['production'], 0)
         self.assertTrue(all(value != 0 for name, value in result['variant_exit_codes'].items() if name != 'production'))
         self.assertFalse(result['kernel_compilation_proven'])
