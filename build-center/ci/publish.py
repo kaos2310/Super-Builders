@@ -12,10 +12,11 @@ import zipfile
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from center_core import request, checked_file
 from ci.versions import official_nova_repository
+from brene77.package import upgrade as upgrade_brene77
 
 
 # Exact reviewed input identities; refreshed source pins require a new review.
-REVIEWED_SUSFS_PIN='795ea7abd1049927665d36935b546a13a9d04a4f'
+REVIEWED_SUSFS_PIN='6d4da32f5c429585e237b7bcbaca3086681488af'
 REVIEWED_GUARD_HOOKS={'bin/zm-bootguard': '8d8a263beacf733facf2113ebc90d80d0a3d3b419cf2c5e5087b0056a6ee0224',
  'bin/zm-droidspaces-vfs': 'b10187e796137f2dcbc9c96289eac487d5c1341276a638a086e49271331ec169',
  'bin/zm-open-redirect': 'dc70359e8574e44ab86fedb75482025ac713479aedebcb08e0a2bfd693d68d54',
@@ -263,7 +264,17 @@ def main():
     guards=list(Path('guard6-files').rglob('ZeroMount-Guard6.13-BRENE76-*.zip'))
     if len(guards)!=1:raise RuntimeError('Expected exactly one complete matching Guard6.13/BRENE76 module')
     checked_guard6(guards[0],plan)
-    shutil.copyfile(guards[0],root/guards[0].name)
+    guard77=upgrade_brene77(guards[0],Path(os.environ['BRENE77_ARCHIVE']),root,plan,{
+        'archive':kernel.name,
+        'archive_sha256':_sha(kernel.read_bytes()),
+        'image_sha256':firmware['image_sha256'],
+        'kernel_release':firmware['kernel_release'],
+        'firmware':firmware['firmware'],
+        'csc':firmware['csc'],
+        'sukisu_pin':plan['sukisu_commit'],
+        'susfs_source_pin':plan['susfs_commit'],
+        'runtime_protocol':runtime['protocol'],
+    })
     source=request(plan['susfs_source_url'],binary=True)
     source_name=f"SuSFS-{plan['susfs_version']}-{plan['susfs_commit'][:8]}-sources.zip"
     (root/source_name).write_bytes(source)
@@ -274,7 +285,8 @@ def main():
                 susfs_path_uid_filter_linked=True,
                 kernel_filename=kernel.name,kernel_sha256=hashlib.sha256(kernel.read_bytes()).hexdigest(),
                 resusfs_filename=modules[0].name,resusfs_sha256=hashlib.sha256(modules[0].read_bytes()).hexdigest(),
-                guard6_filename=guards[0].name,guard6_sha256=hashlib.sha256(guards[0].read_bytes()).hexdigest(),
+                guard6_filename=guard77.name,guard6_sha256=_sha(guard77.read_bytes()),
+                brene_version='0.0.77',
                 guard6_original_controls_preserved=True,guard6_runtime_menu_additive=True)
     (root/'build-plan.json').write_text(json.dumps(plan,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     notes=root/'RELEASE-NOTES.md'
@@ -283,7 +295,7 @@ def main():
         f"SukiSU commit: {plan['sukisu_commit']}\n\nSuSFS commit: {plan['susfs_commit']}\n\n"
         + (f"Requested source: official PR merge preview, {plan['sukisu_pull_request']}. This is a preview, not the main-branch version.\n\n" if plan.get('sukisu_source_kind') == 'official-pull-request-merge-preview' else '') +
         f"Kernel, ARM64 userspace and ZeroMount compatibility jobs passed. Samsung Strict KMI and DLKM CRC gates passed.\n\n"
-        "The separate Guard6.13/BRENE76 ZIP retains the complete custom module and original controls, with Runtime added to the existing menu. Its original configuration and ownership/boot backends are preserved and verified.\n\n"
+        "ZeroMount Guard6.13 includes BRENE 0.0.77, the matching private SuSFS CLI, the 3D WebUI and the original ownership controls. The ZIP records the exact kernel archive and Image hashes.\n\n"
         "ZeroMount prop-watch dispatches to the native core. CI exercises the public entry point and verifies that the former alias cannot recurse.\n\n"
         f"CI run: https://github.com/{plan['repository']}/actions/runs/{plan['run_id']}\n\n"
         f"Kernel correction: {plan['kernel_revision']}. Native and compat directory callbacks apply the existing runtime/owner-aware HIDDEN_NAME policy. Exact-C regression and packaged Image receipts are included.\n\n"

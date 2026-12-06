@@ -1,0 +1,15 @@
+  <section aria-labelledby="paths-heading">
+    <h2 id="paths-heading">Pfadfilter mit Ausnahmen</h2>
+    <p>Trage pro Zeile einen Namen oder ein Muster wie <code>projekt-*</code> ein. Damit Ausnahmen wirken, schalte den jeweiligen Standardfilter in ZeroMount Settings aus und aktiviere den Filter mit Ausnahmen oben.</p>
+    <p id="path-controls-state" class="hint">Wird gelesen …</p>
+    <label for="paths-tmp">Ausnahmen für /data/local/tmp</label>
+    <textarea id="paths-tmp" rows="3" maxlength="8192" spellcheck="false" autocomplete="off" disabled></textarea>
+    <button id="paths-tmp-save" type="button" disabled>TMP-Ausnahmen speichern</button>
+    <label for="paths-sdcard">Ausnahmen für /sdcard</label>
+    <textarea id="paths-sdcard" rows="3" maxlength="8192" spellcheck="false" autocomplete="off" disabled></textarea>
+    <button id="paths-sdcard-save" type="button" disabled>SD-Karten-Ausnahmen speichern</button>
+    <label for="paths-app-dirs">App-Ordner in Android/data, media und obb verbergen</label>
+    <textarea id="paths-app-dirs" rows="3" maxlength="8192" spellcheck="false" autocomplete="off" disabled></textarea>
+    <small>Ein Paketname pro Zeile. Beim nächsten Boot beeinflusst SuSFS die Sichtbarkeit der vorhandenen Ordner. Ihre Dateien bleiben erhalten.</small>
+    <button id="paths-app-dirs-save" type="button" disabled>App-Liste speichern</button>
+  </section>

@@ -7,7 +7,7 @@ sys.path.insert(0,str(HERE.parent))
 from ci.publish import checked_guard6
 from ci.forgejo import CODE, COUNT, PIN
 from brene76.apply import apply as apply_brene76
-SUSFS='795ea7abd1049927665d36935b546a13a9d04a4f'
+SUSFS='6d4da32f5c429585e237b7bcbaca3086681488af'
 HOOKS={'bin/zm-susfs-owner','bin/zm-patch-policy','bin/zm-bootguard','bin/zm-droidspaces-vfs','bin/zm-open-redirect','post-fs-data.sh','boot-completed.sh','service.sh'}
 def sha(data):return hashlib.sha256(data).hexdigest()
 
@@ -81,7 +81,7 @@ def package(helpers,plan,helper,output,susfs_tool):
     members['module.prop']=(
         'id=meta-zeromount\nname=ZeroMount\n'
         f'version=v2.0.216-dev.guard6.13.brene76.susfs240.nova{code}.propwatchfix1.3d\n'
-        'versionCode=2026120101\nauthor=Enginex0, KAOSLAB integration\n'
+        'versionCode=2026120601\nauthor=Enginex0, KAOSLAB integration\n'
         f'description=Guard6.13, 3D WebUI, SuSFS2.4.0 und Nova {code} fuer S928BXXU6EZJB EUX.\n'
         'metamodule=1\nbanner=banner.png\n'
     ).encode()

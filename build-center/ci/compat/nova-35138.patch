@@ -247,121 +247,25 @@ index 00000000..4c390240
 +#define ksu_get_uid_t(x) ((x).val)
 +#endif
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 29b4438f..547ca01d 100644
+index 5941f2dc..b902c739 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
-@@ -6,6 +6,9 @@
- #include <linux/sched.h>
- #include <linux/workqueue.h>
- #include <linux/moduleparam.h>
-+#include <linux/susfs.h>
-+#include "hook/setuid_hook.h"
-+#include "feature/sucompat.h"
+@@ -13,7 +13,6 @@
+ #include "klog.h" // IWYU pragma: keep
+ #include "manager/manager_observer.h"
+ #include "manager/throne_tracker.h"
+-#include "hook/syscall_event_bridge.h"
+ #include "hook/syscall_hook_manager.h"
+ #include "hook/lsm_hook.h"
+ #include "runtime/ksud.h"
+@@ -192,7 +191,6 @@
+         ksu_load_allow_list();
+         ksu_dynamic_manager_load();
  
- #include "policy/allowlist.h"
- #include "policy/app_profile.h"
-@@ -156,12 +159,9 @@ int __init kernelsu_init(void)
-         return ret;
-     }
+-        ksu_stop_ksud_execve_hook();
+         ksu_syscall_hook_manager_init();
  
--    if (spoof_release || spoof_version) {
-+    if (spoof_release || spoof_version)
-         ksu_spoof_version(spoof_release, spoof_version);
--    }
--
--    ksu_syscall_hook_init();
--
-+    susfs_init();
-     ksu_feature_init();
-     ksu_sulog_init();
-     ksu_adb_root_init();
-@@ -169,79 +169,25 @@ int __init kernelsu_init(void)
-     ksu_selinux_hide_init();
-     ksu_avc_spoof_init();
-     ksu_shell_su_adb_only_init();
--
-     ksu_supercalls_init();
--    ksu_app_profile_init();
-     ksu_extension_init();
-     ksu_extension_register_all();
--
--    if (ksu_late_loaded) {
--        pr_info("late load mode, skipping kprobe hooks\n");
--
--        apply_kernelsu_rules();
--        cache_sid();
--        setup_ksu_cred();
--
--        // Grant current process (ksud late-load) root
--        // with KSU SELinux domain before enforcing SELinux, so it
--        // can continue to access /data/app etc. after enforcement.
--        escape_to_root_for_init();
--
--        ksu_allowlist_init();
--        ksu_load_allow_list();
--        ksu_dynamic_manager_load();
--
--        ksu_syscall_hook_manager_init();
--
--        ksu_throne_tracker_init();
--        ksu_observer_init();
--        ksu_file_wrapper_init();
--
--        ksu_boot_completed = true;
--        track_throne(false);
--
--        ksu_avc_spoof_late_init();
--        ksu_feature_apply_forced();
--        ksu_extension_apply_forced();
--
--        if (!getenforce()) {
--            pr_info("Permissive SELinux, enforcing\n");
--            setenforce(true);
--        }
--
--    } else {
--        ksu_syscall_hook_manager_init();
--
--        ksu_allowlist_init();
--
--        ksu_throne_tracker_init();
--
--        ksu_ksud_init();
--
--        ksu_preinit_init();
--
--        ksu_file_wrapper_init();
--    }
--
--#ifdef MODULE
--#ifndef CONFIG_KSU_DEBUG
--    kobject_del(&THIS_MODULE->mkobj.kobj);
--#endif
--#endif
-+    ksu_sucompat_init();
-+    ksu_setuid_hook_init();
-+    ksu_allowlist_init();
-+    ksu_throne_tracker_init();
-+    ksu_ksud_init();
-+    ksu_file_wrapper_init();
-     return 0;
- }
- 
- void __exit kernelsu_exit(void)
- {
-     // Phase 1: Stop all hooks first to prevent new callbacks
--    ksu_syscall_hook_manager_exit();
- 
-     ksu_supercalls_exit();
- 
--    if (!ksu_late_loaded) {
--        ksu_ksud_exit();
--        ksu_preinit_exit();
--    }
-+    ksu_ksud_exit();
- 
-     // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
-     synchronize_rcu();
+         ksu_throne_tracker_init();
 diff --git a/kernel/feature/adb_root.c b/kernel/feature/adb_root.c
 index 5945bd16..3535ab20 100644
 --- a/kernel/feature/adb_root.c

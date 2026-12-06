@@ -1,4 +1,4 @@
-"""Reviewed Nova 35134 adapter; retain the Samsung manual-hook profile.
+"""Reviewed Nova 35138 adapter; retain the Samsung manual-hook profile.
 
 This adapter is intentionally bound to one full-history source pin. It keeps
 Nova's native SELinux implementation and adds the newest SUS_PATH command to
@@ -13,20 +13,21 @@ import re
 import shutil
 import subprocess
 
-PIN = '0ef923ce45609ca24a4cb505f5cef0359e0c935e'
+PIN = 'fa770b1f0f3069a19a5e46a4389e6b32a11efb46'
 SOURCE_URL = 'https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git'
 TAG = 'v3.0.0-r1'
-SUSFS_PIN = '795ea7abd1049927665d36935b546a13a9d04a4f'
+SUSFS_PIN = '6d4da32f5c429585e237b7bcbaca3086681488af'
 SUSFS_BASE = 'a2165b6f875b73e2f87d3c6f12814efac8de061d'
 GKI_PATCH_BASE = '9104e6b85a0c5af7b347cb2d52aeb1ff0a3b8fcb72c126422e4ac8a04576b171'
-GKI_PATCH_TARGET = 'adaed18bfa298d83c2d768f0433b7c87f418d157e88df0006d2d962dfb8f3144'
-CODE, COUNT = 35134, 4138
+GKI_PATCH_TARGET = '6f83c8472883644e0496f131116c031bbf9594ee2282e5f3b9f33a88459b9eb1'
+GKI_BUILD_FILES = ('scripts/kallsyms.c', 'scripts/link-vmlinux.sh')
+CODE, COUNT = 35138, 4142
 COMPAT_BASE = '9defbe9f834aac26e70914f716a358ffae3c973e02bda2a39ca7d6c36f410b0b'
-COMPAT_NOVA = '5c3ba699fc7a1db821d3b8555218e5e67c47d0ab754606d0385de0bc0be5b3c8'
+COMPAT_NOVA = '9aad569bfc3f25c24245b7249eb9fabd53275ba48df6b5a20403da2b5c9fc130'
 CERT = '947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef'
 PREVIOUS_SUSFS_HEADER = 'b3de6f8bba7b0c2adf63e4fb9777ccb2dc2916790b8fd085e8723e60f6dec25d'
 SUSFS_SOURCE_HASHES = {
-    'fs/susfs.c': ('eb192f62a9ec70b0c00b0e800d5734a7e51f357bb3d001e10d1e3be9f76e9b0d', 'f1b98afa02dea7f512ee947307d7d514d894775762361ae4aaed817a2d554dbf'),
+    'fs/susfs.c': ('eb192f62a9ec70b0c00b0e800d5734a7e51f357bb3d001e10d1e3be9f76e9b0d', '1ab3d666226169d12520db2536421b3e6804994eab934e946150781d11996e64'),
     'include/linux/susfs.h': ('1dbe8e9d31211bf07eacf5c28054b7f3bb27d034565b88f1ddff371c356c4dd6', '763a502a37c3ffa3807ba2cab46af31807b8bd87cccb86d12e552d0532a96573'),
     'include/linux/susfs_def.h': ('cb441cb566d009bce20c1f4ce43fa10ce3472daafd0f37e144cdf1be87b3f88e', 'e8a1cee4b41bcdce43998ae337e60fca9888b2f8bea47074fe3b3377220794d8'),
 }
@@ -68,7 +69,7 @@ def prepare_nova_helpers(root, plan):
     helpers = Path(root)/'android14-6.1/build-helpers'
     compat = helpers/f'sukisu-{CODE}-susfs/compat.patch'
     current = sha(compat.read_bytes())
-    reviewed = Path(__file__).with_name('compat')/'nova-35004.patch'
+    reviewed = Path(__file__).with_name('compat')/'nova-35138.patch'
     if current not in (COMPAT_BASE, COMPAT_NOVA) or sha(reviewed.read_bytes()) != COMPAT_NOVA:
         raise RuntimeError('Nova compatibility patch requires exact reviewed pre/postimages')
     compat.write_bytes(reviewed.read_bytes())
@@ -294,15 +295,7 @@ def native_susfs_view(data):
 
 
 def review_native_gki_delta(base, target):
-    """Bound the exact upstream VFS delta to this already ported profile.
-
-    New functional SUS_PATH code is carried by fs/susfs.c and both headers.
-    In the 50er patch, new setxattr/default/force helpers belong to the manual
-    SELinux implementation which this profile replaces with native Nova.
-    Remaining changes are include guards (equivalent with all three required
-    options built in), hot annotations, and patch context/formatting. Replaying
-    the full generic patch would undo the separately audited Samsung VFS port.
-    """
+    """Keep the audited Samsung VFS and Nova SELinux hooks on the new SuSFS source."""
     if (sha(base), sha(target)) != (GKI_PATCH_BASE, GKI_PATCH_TARGET):
         raise RuntimeError('Unreviewed generic GKI patch delta for native Nova profile')
     return {'upstream_old_patch_sha256': sha(base), 'upstream_new_patch_sha256': sha(target),
@@ -311,11 +304,33 @@ def review_native_gki_delta(base, target):
                                         'susfs_security_context_to_sid_force'],
             'native_nova_setxattr_implementation_retained': True,
             'samsung_vfs_port_retained': True,
+            'upstream_kallsyms_build_sources': list(GKI_BUILD_FILES),
+            'compile_time_symbol_pruning_for_kpm': False,
+            'symbol_filter_on_ezjb': 'existing runtime ABI v1',
             'equivalent_include_guards_require': ['CONFIG_KSU_SUSFS=y',
                 'CONFIG_KSU_SUSFS_SUS_PATH=y', 'CONFIG_KSU_SUSFS_OPEN_REDIRECT=y'],
             'remaining_nonfunctional_changes': ['hot attributes', 'comments', 'patch offsets and context'],
             'functional_uid_filter_sources': ['fs/susfs.c', 'include/linux/susfs.h',
                                               'include/linux/susfs_def.h']}
+
+
+def gki_build_patch(target):
+    """Extract the two reviewed upstream build sections and keep symbols for KPM."""
+    if sha(target) != GKI_PATCH_TARGET:
+        raise RuntimeError('Unreviewed SuSFS build script patch')
+    sections = re.split(rb'(?=^diff --git )', target, flags=re.M)
+    extracted = []
+    for name in GKI_BUILD_FILES:
+        header = f'diff --git a/{name} b/{name}\n'.encode()
+        matches = [part for part in sections if part.startswith(header)]
+        if len(matches) != 1:
+            raise RuntimeError('Expected exactly one upstream build section for '+name)
+        extracted.append(matches[0])
+    return once(
+        b''.join(extracted).decode(),
+        '+\tif is_enabled CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS; then\n',
+        '+\tif is_enabled CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS && ! is_enabled CONFIG_KPM; then\n',
+    ).encode()
 
 
 def merge_susfs_file(name, local, base, target, merger):
@@ -380,7 +395,8 @@ def verified_release(common):
 
 def attest_sus_path(common, ksu, vmlinux, config):
     verified_release(common)
-    for option in ('CONFIG_KSU_SUSFS=y', 'CONFIG_KSU_SUSFS_SUS_PATH=y', 'CONFIG_KSU_SUSFS_OPEN_REDIRECT=y'):
+    for option in ('CONFIG_KSU_SUSFS=y', 'CONFIG_KSU_SUSFS_SUS_PATH=y', 'CONFIG_KSU_SUSFS_OPEN_REDIRECT=y',
+                   'CONFIG_KPM=y'):
         if option not in config.read_text().splitlines():
             raise RuntimeError('Native GKI delta review requires '+option)
     dispatch = (ksu/'kernel/supercall/dispatch.c').read_text()
@@ -426,6 +442,7 @@ def test_sus_path(common, cc, work, *, upstream_pin=SUSFS_PIN):
     isolated_visible = {
         'f76b81f2a6bf98e4029cc0c823c054edbec29803': True,
         '795ea7abd1049927665d36935b546a13a9d04a4f': False,
+        '6d4da32f5c429585e237b7bcbaca3086681488af': False,
     }[upstream_pin]
     common, work = Path(common), Path(work)
     work.mkdir(parents=True, exist_ok=True)

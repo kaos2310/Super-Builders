@@ -185,6 +185,20 @@ def prepare_susfs(common):
         if adapter:
             review=adapter.review_native_gki_delta(*patches)
             (work/'native-gki-port-review.json').write_text(json.dumps(review,indent=2)+'\n')
+            # Apply the two build-script changes against this tree's exact
+            # preimages, then merge them only after the Samsung overlay is ready.
+            build_tree=work/'native-gki-build'
+            build_tree.mkdir()
+            command('git','init','-q',build_tree)
+            for name in adapter.GKI_BUILD_FILES:
+                dest=build_tree/name
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(common/name,dest)
+            build_patch=adapter.gki_build_patch(patches[1])
+            command('git','-C',build_tree,'apply','--check','-',input=build_patch)
+            command('git','-C',build_tree,'apply','-',input=build_patch)
+            for name in adapter.GKI_BUILD_FILES:
+                records[name]=[(common/name).read_bytes(),(build_tree/name).read_bytes()]
         else:
             touched=set()
             for patch in patches:

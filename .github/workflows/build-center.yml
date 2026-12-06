@@ -1,10 +1,10 @@
 name: SukiSU Build Center
-run-name: SukiSU Nova 35134 · EZJB · ${{ inputs.request_id || 'Forgejo' }} · 3D WebUI
+run-name: SukiSU Nova 35138 · EZJB · ${{ inputs.request_id || 'Forgejo' }} · 3D WebUI
 'on':
   workflow_dispatch:
     inputs:
       channel:
-        description: Geprüfter offizieller Forgejo-Stand Nova 35134
+        description: Geprüfter offizieller Forgejo-Stand Nova 35138
         type: choice
         options:
         - main
@@ -21,7 +21,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: build-center-${{ github.repository }}-s928b-ezjb-nova35134-${{ github.ref_name }}
+  group: build-center-${{ github.repository }}-s928b-ezjb-nova35138-${{ github.ref_name }}
   cancel-in-progress: false
 jobs:
   resolve:
@@ -48,8 +48,8 @@ jobs:
         set -euo pipefail
         python3 build-center/ci/forgejo.py "$RUNNER_TEMP/forgejo-nova"
         ARGS=(--channel "$CHANNEL" --forgejo-checkout "$RUNNER_TEMP/forgejo-nova")
-        ARGS+=(--expected-main-commit 0ef923ce45609ca24a4cb505f5cef0359e0c935e --expected-main-code 35134)
-        ARGS+=(--expected-susfs-commit 795ea7abd1049927665d36935b546a13a9d04a4f)
+        ARGS+=(--expected-main-commit fa770b1f0f3069a19a5e46a4389e6b32a11efb46 --expected-main-code 35138)
+        ARGS+=(--expected-susfs-commit 6d4da32f5c429585e237b7bcbaca3086681488af)
         [[ "$FORCE" != true ]] || ARGS+=(--force)
         python3 build-center/ci/check_updates.py "${ARGS[@]}"
     - uses: actions/upload-artifact@v7
@@ -444,8 +444,8 @@ jobs:
     - name: Require the exact ${{ needs.resolve.outputs.code }} source pair
       run: |
         set -euo pipefail
-        test '${{ needs.resolve.outputs.pin }}' = 0ef923ce45609ca24a4cb505f5cef0359e0c935e
-        test '${{ needs.resolve.outputs.code }}' = 35134
+        test '${{ needs.resolve.outputs.pin }}' = fa770b1f0f3069a19a5e46a4389e6b32a11efb46
+        test '${{ needs.resolve.outputs.code }}' = 35138
     - name: Checkout verified Forgejo Nova source for userspace
       run: python3 .build-center/build-center/ci/forgejo.py sukisu
     - uses: dtolnay/rust-toolchain@stable
@@ -2637,14 +2637,20 @@ jobs:
         pattern: ZeroMount-Guard6.13-BRENE76-*
         path: guard6-files
         merge-multiple: true
-    - name: ZIP-Inhalt und SHA-256 prüfen
+    - name: BRENE 0.0.77 integrieren und alle ZIPs prüfen
       env:
         CENTER_ARTIFACT_ONLY: 'true'
         CENTER_PLAN: ${{ needs.resolve.outputs.plan }}
-      run: python3 build-center/ci/publish.py release-files
+        BRENE77_ARCHIVE: ${{ runner.temp }}/BRENE-v0.0.77.zip
+      run: |
+        set -euo pipefail
+        curl --fail --location --retry 3 \
+          'https://github.com/rrr333nnn333/BRENE/releases/download/v0.0.77/BRENE-v0.0.77.zip' \
+          --output "$BRENE77_ARCHIVE"
+        python3 build-center/ci/publish.py release-files
     - uses: actions/upload-artifact@v7
       with:
-        name: EZJB-Nova35134-SuSFS240-3D-verified
+        name: EZJB-Nova35138-SuSFS240-3D-verified
         path: release-files/
         if-no-files-found: error
         retention-days: 30
