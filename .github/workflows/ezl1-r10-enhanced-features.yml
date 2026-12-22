@@ -222,15 +222,81 @@ jobs:
           PY
           bash "$work/log-only.sh" "$common" 2>&1 | tee "$report/log-default.log"
           p="$builder/SukiSU-Ultra/patches/60_zeromount-android14-6.1.patch"
-          # Do not replay conflicting task-mmu/stat hooks or unrelated
-          # defconfig changes. Retain the old structural VFS reconciliation.
-          awk '
-            /^--- a\/fs\/proc\/task_mmu\.c/ { skip=1; next }
-            /^--- a\/fs\/stat\.c/ { skip=1; next }
-            /^--- a\/arch\/arm64\/configs\/gki_defconfig/ { skip=1; next }
-            skip && /^--- a\// { skip=0 }
-            !skip { print }
-          ' "$p" > "$work/zeromount-filtered.patch"
+          # Reconcile the eight context-drift hunks at exact anchors.
+          # All unchanged sections still use zero-fuzz patch application.
+          python3 - "$common" "$p" "$work" "$helpers" <<'PY'
+          from pathlib import Path
+          import importlib.util, re, sys
+          common, patch, work, helpers = map(Path, sys.argv[1:])
+          spec = importlib.util.spec_from_file_location("vfs", helpers / "apply-enhanced-susfs-vfs.py")
+          vfs = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(vfs)
+          parts = re.split(r"(?=^--- )", patch.read_text(), flags=re.M)
+          out = []
+          edits = {}
+          def hunk(path, index):
+              return vfs.added_hunks(patch, path)[index]
+          def insert(path, anchor, addition, before=False):
+              t = edits.get(path, (common/path).read_text())
+              if addition.strip() in t:
+                  raise RuntimeError(f"Unexpected preexisting addition: {path}")
+              edits[path] = vfs.once(t, anchor, addition + anchor if before else anchor + addition)
+          for part in parts:
+              if not part.strip():
+                  continue
+              path = re.search(r"^\+\+\+ b/([^\t\n]+)", part, re.M).group(1)
+              if path in ("arch/arm64/configs/gki_defconfig","fs/proc/task_mmu.c","fs/stat.c","fs/readdir.c"):
+                  continue
+              if path == "fs/Kconfig":
+                  insert(path, "config KSU_SUSFS_SUS_KSTAT_REDIRECT\n", hunk(path,0), True)
+                  continue
+              drop = {"fs/namei.c":0,"fs/proc/base.c":1,"fs/statfs.c":0}.get(path)
+              if drop is not None:
+                  head,*hunks = re.split(r"(?=^@@ )",part,flags=re.M)
+                  out.append(head+"".join(x for i,x in enumerate(hunks) if i!=drop))
+              else:
+                  out.append(part)
+          insert("fs/namei.c", '#include "internal.h"\n', hunk("fs/namei.c",0))
+          insert("fs/proc/base.c", "\tpathname = d_path(path, tmp, PATH_MAX);\n", hunk("fs/proc/base.c",1), True)
+          insert("fs/statfs.c", '#include "internal.h"\n', hunk("fs/statfs.c",0))
+          insert("fs/readdir.c", "#include <asm/unaligned.h>\n", hunk("fs/readdir.c",0))
+          # Preserve the normal directory stream. The legacy patch injected
+          # from the start of the caller buffer, even after real entries had
+          # been written. For this source-only candidate, use the native
+          # Android getdents64 ABI and inject only on an empty real read.
+          # Legacy getdents/compat layouts need their own ABI review.
+          t=edits["fs/readdir.c"]
+          matches=list(re.finditer(r"^SYSCALL_DEFINE3\(getdents64,",t,re.M))
+          assert len(matches)==1
+          a=matches[0].start()
+          b=t.index("\n}\n",a)+3
+          body=t[a:b]
+          before="\terror = iterate_dir(f.file, &buf.ctx);\n"
+          after="\tif (error >= 0)\n\t\terror = buf.error;\n"
+          assert body.count(before)==1 and body.count(after)==1
+          body=body.replace(before, "#ifdef CONFIG_ZEROMOUNT\n\tif (f.file->f_pos >= ZEROMOUNT_MAGIC_POS) {\n\t\terror = 0;\n\t\tgoto zm_empty_read;\n\t}\n#endif\n"+before,1)
+          body=body.replace(after,after+"""
+          #ifdef CONFIG_ZEROMOUNT
+          zm_empty_read:
+                  if (error == 0 && !buf.prev_reclen && !signal_pending(current)) {
+                          void __user *cursor = dirent;
+                          int remaining = buf.count;
+
+                          zeromount_inject_dents64(f.file, &cursor, &remaining,
+                                                   &f.file->f_pos);
+                          error = buf.count - remaining;
+                          goto zm_done;
+                  }
+          #endif
+          """,1)
+          assert body.count("\tfdput_pos(f);\n")==1
+          body=body.replace("\tfdput_pos(f);\n","#ifdef CONFIG_ZEROMOUNT\nzm_done:\n#endif\n\tfdput_pos(f);\n",1)
+          edits["fs/readdir.c"]=t[:a]+body+t[b:]
+          for path,t in edits.items():
+              (common/path).write_text(t)
+          (work/"zeromount-filtered.patch").write_text("".join(out))
+          print("Resolved eight context drifts using exact anchors; legacy dirent ABI remains unvalidated")
+          PY
           patch -d "$common" -p1 --batch --forward --dry-run -F0 < "$work/zeromount-filtered.patch" 2>&1 | tee "$report/zeromount-apply-check.log"
           patch -d "$common" -p1 --batch --forward -F0 --no-backup-if-mismatch < "$work/zeromount-filtered.patch"
           python3 "$helpers/apply-enhanced-susfs-vfs.py" zeromount "$common" "$p"
