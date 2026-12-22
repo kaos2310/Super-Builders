@@ -159,6 +159,8 @@ jobs:
           python3 "$GITHUB_WORKSPACE/ci/r10/probe-config.py" \
             "$GITHUB_WORKSPACE/r10-reference/build-center/ci/compat/nova-35004.patch" \
             "$work/nova-probe/kernel/Kconfig"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libelf-dev libssl-dev flex bison bc dwarves
           fetch_tools() {
             local url=$1 destination=$2
             mkdir -p "$destination"
@@ -179,7 +181,10 @@ jobs:
           for opt in KSU KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_OPEN_REDIRECT KDP KDP_NS KDP_CRED RKP ARM64_PTR_AUTH ARM64_PTR_AUTH_KERNEL MODVERSIONS SECURITY_SELINUX SECURITY_DEFEX; do
             grep -Fx "CONFIG_$opt=y" "$work/build/.config"
           done
-          make "${args[@]}" -j"$(nproc)" prepare 2>&1 | tee "$report/probe-prepare.log"
+          rc=0
+          make "${args[@]}" -j"$(nproc)" prepare 2>&1 | tee "$report/probe-prepare.log" || rc=$?
+          printf '%s\n' "$rc" > "$report/probe-prepare-exit.txt"
+          test "$rc" = 0
           rc=0
           make "${args[@]}" -k -j"$(nproc)" fs/exec.o fs/namei.o fs/namespace.o fs/proc/base.o fs/read_write.o fs/susfs.o 2>&1 | tee "$report/probe-compile.log" || rc=$?
           printf '%s\n' "$rc" > "$report/probe-compile-exit.txt"
