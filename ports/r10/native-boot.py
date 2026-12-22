@@ -50,7 +50,44 @@ source+="\n\n"+"\n\n".join(wrappers)+"\n"
 for inc in ("#include <linux/ksu_boot_rc.h>", "#include <linux/overflow.h>"):
     if inc not in source:
         source=inc+"\n"+source
+# Nova 35204 retains one input-event call to the original deferred stop
+# routine. The manual adapter removed its syscall/kprobe implementation.
+# Keep the call's asynchronous behavior: input callbacks may hold a spinlock,
+# whereas static_branch_disable can sleep. Do not stub the call or disable
+# the safe-mode input hook unconditionally.
+remaining_stop = "ksu_stop_input_hook_runtime();"
+assert source.count(remaining_stop) == 1
+assert "#include <linux/workqueue.h>" in source
+key = "DEFINE_STATIC_KEY_TRUE(ksu_is_input_hook_enabled);"
+source = once(source, key, key + """
+
+static void ksu_manual_stop_input_workfn(struct work_struct *work)
+{
+    if (static_key_enabled(&ksu_is_input_hook_enabled))
+        static_branch_disable(&ksu_is_input_hook_enabled);
+}
+static DECLARE_WORK(ksu_manual_stop_input_work, ksu_manual_stop_input_workfn);
+
+static void ksu_stop_input_hook_runtime(void)
+{
+    schedule_work(&ksu_manual_stop_input_work);
+}
+""")
+source = once(source, "void __exit ksu_ksud_exit()\n{",
+              "void __exit ksu_ksud_exit()\n{\n    cancel_work_sync(&ksu_manual_stop_input_work);")
 p.write_text(source)
+# The inherited manual sucompat routine no longer uses the old path local.
+# Remove only this unused declaration; keep the existing authorization and
+# error-handling logic untouched and continue treating warnings as errors.
+p=nova/"kernel/feature/sucompat.c"
+s=p.read_text()
+sig="static inline int do_ksu_handle_execveat_sucompat(int *fd, const char *filename, struct user_arg_ptr *argv)"
+a,b=bounds(s,sig)
+body=s[a:b]
+assert len(re.findall(r"\bkpath\b",body))==1, "unexpected kpath use"
+body=once(body,"    struct path kpath;\n","")
+p.write_text(s[:a]+body+s[b:])
+print("Reconciled retained deferred input stop and unused sucompat local")
 # Remove the additional generic size adjustment. Samsung already calls its
 # audited direct boot wrapper in newfstat; there must never be two increments.
 p=common/"fs/stat.c"
