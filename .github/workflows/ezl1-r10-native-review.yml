@@ -1,0 +1,67 @@
+name: R10 native Nova source-port review
+run-name: SM-S928B EZL1 Nova native hook merge inputs (source review)
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-native-review.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: 9ba216c256d3453b47bdff2ff62f05efa05a084b
+          path: r10-reference
+          sparse-checkout: build-center/ci/compat
+          persist-credentials: false
+      - name: Record immutable upstream preimages and reference adapter rejects
+        shell: bash
+        run: |
+          set -euo pipefail
+          nova="$RUNNER_TEMP/nova"
+          report="$RUNNER_TEMP/review"
+          mkdir -p "$report"
+          git init -q "$nova"
+          git -C "$nova" fetch --no-tags --depth=1 https://git.nya.shirkneko.top:20003/shirkneko/SukiSU 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+          git -C "$nova" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$nova" rev-parse HEAD)" = 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+          patch="$GITHUB_WORKSPACE/r10-reference/build-center/ci/compat/nova-35004.patch"
+          test -s "$patch"
+          # Exact preimages for review, not a partially applied build tree.
+          for f in kernel/core/init.c kernel/hook/setuid_hook.c kernel/policy/app_profile.c kernel/supercall/dispatch.c; do
+            mkdir -p "$report/upstream/$(dirname "$f")"
+            cp "$nova/$f" "$report/upstream/$f"
+            printf '\n===== START %s =====\n' "$f"
+            cat "$nova/$f"
+            printf '\n===== END %s =====\n' "$f"
+          done
+          # Capture the exact R9 vendor changes, not an automatic overwrite.
+          diff -ruN --exclude=.git "$nova/kernel" "$GITHUB_WORKSPACE/profile/nova/kernel" > "$report/r9-vs-upstream.diff" || test "$?" = 1
+          cp -a "$nova" "$RUNNER_TEMP/adapter-rejects"
+          rc=0
+          git -C "$RUNNER_TEMP/adapter-rejects" apply --reject "$patch" > "$report/adapter.log" 2>&1 || rc=$?
+          cat "$report/adapter.log"
+          printf '%s\n' "$rc" > "$report/adapter-exit.txt"
+          cd "$RUNNER_TEMP/adapter-rejects"
+          while IFS= read -r -d '' f; do
+            mkdir -p "$report/rejects/$(dirname "$f")"
+            cp "$f" "$report/rejects/$f"
+            printf '\n===== REJECT %s =====\n' "$f"
+            cat "$f"
+          done < <(find kernel -name '*.rej' -print0)
+          # Never package or compile the intentionally incomplete reject tree.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-Nova35204-native-source-port-review-NOT-FLASHABLE
+          path: ${{ runner.temp }}/review/
+          retention-days: 30
