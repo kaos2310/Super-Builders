@@ -1,0 +1,33 @@
+name: EZL1 Nova manager and PAC
+
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-manager-pac
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and verify SM-S928B EZL1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bc bison build-essential flex kmod libelf-dev libssl-dev rsync
+      - name: Fetch pinned sources and toolchain
+        run: bash ci/prepare.sh
+      - name: Compile the kernel and check its configuration, PAC and ABI
+        run: bash ci/build.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: S928BXXS6EZL1-EUX-Nova35204-Manager-PAC
+          path: ${{ runner.temp }}/ezl1/artifact/
+          if-no-files-found: error
+          retention-days: 30

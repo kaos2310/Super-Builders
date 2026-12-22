@@ -1,0 +1,1267 @@
+diff --git a/arch/arm64/kvm/hyp/include/nvhe/pkvm.h b/arch/arm64/kvm/hyp/include/nvhe/pkvm.h
+index 00526b8863e8e4ff14cc13cecbccbae47da4dcac..adaa2330100b11756201b315bdd9d86e1aaab8b6 100755
+--- a/arch/arm64/kvm/hyp/include/nvhe/pkvm.h
++++ b/arch/arm64/kvm/hyp/include/nvhe/pkvm.h
+@@ -12,6 +12,9 @@
+ #include <nvhe/gfp.h>
+ #include <nvhe/spinlock.h>
+ 
++/* Sentinel: distinct from NULL and any real pkvm_hyp_vcpu pointer. */
++#define PKVM_PVMFW_ENTERED ((struct pkvm_hyp_vcpu *)-1L)
++
+ /*
+  * Misconfiguration events that can undermine pKVM security.
+  */
+@@ -62,8 +65,14 @@ struct pkvm_hyp_vm {
+ 	struct hyp_pool pool;
+ 	hyp_spinlock_t lock;
+ 
+-	/* Primary vCPU pending entry to the pvmfw */
+-	struct pkvm_hyp_vcpu *pvmfw_entry_vcpu;
++	/*
++	 * Primary vCPU slot, set once at first successful init and
++	 * never cleared after the primary has entered pvmfw. Encodings:
++	 *   NULL                - no primary claimed.
++	 *   real vCPU pointer   - claimed; for pvmfw VMs, not yet entered.
++	 *   PKVM_PVMFW_ENTERED  - claimed and has entered pvmfw (sticky).
++	 */
++	struct pkvm_hyp_vcpu *primary_vcpu;
+ 
+ 	/*
+ 	 * The number of vcpus initialized and ready to run.
+@@ -125,7 +134,7 @@ bool kvm_handle_pvm_restricted(struct kvm_vcpu *vcpu, u64 *exit_code);
+ void kvm_reset_pvm_sys_regs(struct kvm_vcpu *vcpu);
+ int kvm_check_pvm_sysreg_table(void);
+ 
+-void pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu);
++int pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu);
+ 
+ bool kvm_handle_pvm_hvc64(struct kvm_vcpu *vcpu, u64 *exit_code);
+ bool kvm_hyp_handle_hvc64(struct kvm_vcpu *vcpu, u64 *exit_code);
+diff --git a/arch/arm64/kvm/hyp/nvhe/hyp-main.c b/arch/arm64/kvm/hyp/nvhe/hyp-main.c
+index 1b5fdbfa6de85e22e08b44708165b093e998a777..cc13fe76271c40e58e3e55c05bb60f3fc35ac2d6 100755
+--- a/arch/arm64/kvm/hyp/nvhe/hyp-main.c
++++ b/arch/arm64/kvm/hyp/nvhe/hyp-main.c
+@@ -94,14 +94,37 @@ static void handle_pvm_entry_psci(struct pkvm_hyp_vcpu *hyp_vcpu)
+ 			unsigned long cpu_id = smccc_get_arg1(&hyp_vcpu->vcpu);
+ 			struct pkvm_hyp_vcpu *target_vcpu;
+ 			struct pkvm_hyp_vm *hyp_vm;
++			int prev;
+ 
+ 			hyp_vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+ 			target_vcpu = pkvm_mpidr_to_hyp_vcpu(hyp_vm, cpu_id);
+ 
+-			if (target_vcpu && READ_ONCE(target_vcpu->power_state) == PSCI_0_2_AFFINITY_LEVEL_ON_PENDING)
+-				WRITE_ONCE(target_vcpu->power_state, PSCI_0_2_AFFINITY_LEVEL_OFF);
+-
+-			ret = PSCI_RET_INTERNAL_FAILURE;
++			/*
++			 * pvm_psci_vcpu_on() resolved this MPIDR before
++			 * forwarding and vcpus[] entries are never removed,
++			 * so a NULL here is an EL2-internal invariant
++			 * violation, not host-reachable.
++			 */
++			WARN_ON(!target_vcpu);
++
++			prev = cmpxchg_relaxed(&target_vcpu->power_state,
++					       PSCI_0_2_AFFINITY_LEVEL_ON_PENDING,
++					       PSCI_0_2_AFFINITY_LEVEL_OFF);
++			/*
++			 * Rollback win (prior == ON_PENDING): target never ran.
++			 * Clear reset_state->reset so a future smp_load_acquire
++			 * doesn't pair with this cancelled cycle's release, and
++			 * report INTERNAL_FAILURE. Otherwise the target's reset
++			 * advanced past ON_PENDING (possibly on to OFF via its
++			 * own CPU_OFF), so per PSCI the guest sees SUCCESS.
++			 */
++			if (prev == PSCI_0_2_AFFINITY_LEVEL_ON_PENDING) {
++				WRITE_ONCE(target_vcpu->vcpu.arch.reset_state.reset,
++					   false);
++				ret = PSCI_RET_INTERNAL_FAILURE;
++			} else {
++				ret = PSCI_RET_SUCCESS;
++			}
+ 		}
+ 
+ 		break;
+@@ -837,8 +860,10 @@ static void handle___kvm_vcpu_run(struct kvm_cpu_context *host_ctxt)
+ 		goto out;
+ 
+ 	if (unlikely(hyp_vcpu)) {
+-		if (hyp_vcpu->power_state == PSCI_0_2_AFFINITY_LEVEL_ON_PENDING)
+-			pkvm_reset_vcpu(hyp_vcpu);
++		if (hyp_vcpu->power_state == PSCI_0_2_AFFINITY_LEVEL_ON_PENDING) {
++			if (pkvm_reset_vcpu(hyp_vcpu))
++				goto out;
++		}
+ 
+ 		if (unlikely(!is_vcpu_runnable(hyp_vcpu)))
+ 			goto out;
+diff --git a/arch/arm64/kvm/hyp/nvhe/mem_protect.c b/arch/arm64/kvm/hyp/nvhe/mem_protect.c
+index 41712b61603a3e0ce2a069079b00901545e0d689..c6975d8353d7fc2b54f8d7daf563c9cff0a2a8cd 100755
+--- a/arch/arm64/kvm/hyp/nvhe/mem_protect.c
++++ b/arch/arm64/kvm/hyp/nvhe/mem_protect.c
+@@ -341,6 +341,9 @@ int __pkvm_guest_relinquish_to_host(struct pkvm_hyp_vcpu *vcpu,
+ 	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(vcpu);
+ 	int ret;
+ 
++	if (ipa & ~PAGE_MASK)
++		return -EINVAL;
++
+ 	host_lock_component();
+ 	guest_lock_component(vm);
+ 
+diff --git a/arch/arm64/kvm/hyp/nvhe/pkvm.c b/arch/arm64/kvm/hyp/nvhe/pkvm.c
+index 614298c51d28f6d125e6ad3a337eca92b615fd41..74848e1f7a9e7e87f2bc782f1f46b57e2847e88d 100755
+--- a/arch/arm64/kvm/hyp/nvhe/pkvm.c
++++ b/arch/arm64/kvm/hyp/nvhe/pkvm.c
+@@ -441,10 +441,10 @@ static int pkvm_vcpu_init_psci(struct pkvm_hyp_vcpu *hyp_vcpu)
+ 		reset_state->reset = false;
+ 		hyp_vcpu->power_state = PSCI_0_2_AFFINITY_LEVEL_OFF;
+ 	} else if (pkvm_hyp_vm_has_pvmfw(hyp_vm)) {
+-		if (hyp_vm->pvmfw_entry_vcpu)
++		if (READ_ONCE(hyp_vm->primary_vcpu))
+ 			return -EINVAL;
+ 
+-		hyp_vm->pvmfw_entry_vcpu = hyp_vcpu;
++		WRITE_ONCE(hyp_vm->primary_vcpu, hyp_vcpu);
+ 		reset_state->reset = true;
+ 		hyp_vcpu->power_state = PSCI_0_2_AFFINITY_LEVEL_ON_PENDING;
+ 	} else {
+@@ -974,17 +974,45 @@ void pkvm_poison_pvmfw_pages(void)
+ }
+ 
+ /*
+- * This function sets the registers on the vcpu to their architecturally defined
+- * reset values.
++ * Gate entry to the vCPU; on the first entry after OFF -> ON_PENDING,
++ * reset its registers to architectural values.
+  *
+- * Note: Can only be called by the vcpu on itself, after it has been turned on.
++ * Returns 0 if the vCPU is runnable on return, or -ECANCELED if a
++ * concurrent rollback or unpublished reset_state cancelled this entry.
++ *
++ * Caller must be the vCPU itself.
+  */
+-void pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
++int pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
+ {
+ 	struct vcpu_reset_state *reset_state = &hyp_vcpu->vcpu.arch.reset_state;
+ 	struct pkvm_hyp_vm *hyp_vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
++	int prev;
++
++	/*
++	 * Pair with smp_store_release in pvm_psci_vcpu_on() (or the
++	 * plain write under vcpus_lock in pkvm_vcpu_init_psci() for
++	 * first-run). False: source not yet published, bail.
++	 */
++	if (!smp_load_acquire(&reset_state->reset))
++		return -ECANCELED;
+ 
+-	WARN_ON(!reset_state->reset);
++	/*
++	 * Commit ON_PENDING -> ON before any side effect: a concurrent
++	 * rollback may race and advance power_state to OFF. Relaxed:
++	 * atomic transition + observe prior is the contract; reset_state
++	 * publication is the release/acquire pair above.
++	 */
++	prev = cmpxchg_relaxed(&hyp_vcpu->power_state,
++			       PSCI_0_2_AFFINITY_LEVEL_ON_PENDING,
++			       PSCI_0_2_AFFINITY_LEVEL_ON);
++	if (prev != PSCI_0_2_AFFINITY_LEVEL_ON_PENDING) {
++		/*
++		 * Only a concurrent rollback (ON_PENDING -> OFF) can race us
++		 * here.
++		 */
++		WARN_ON(prev != PSCI_0_2_AFFINITY_LEVEL_OFF);
++		return -ECANCELED;
++	}
+ 
+ 	pkvm_vcpu_init_ptrauth(hyp_vcpu);
+ 	kvm_reset_vcpu_core(&hyp_vcpu->vcpu);
+@@ -992,7 +1020,7 @@ void pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
+ 
+ 	/* Must be done after reseting sys registers. */
+ 	kvm_reset_vcpu_psci(&hyp_vcpu->vcpu, reset_state);
+-	if (hyp_vm->pvmfw_entry_vcpu == hyp_vcpu) {
++	if (READ_ONCE(hyp_vm->primary_vcpu) == hyp_vcpu) {
+ 		struct kvm_vcpu *host_vcpu = hyp_vcpu->host_vcpu;
+ 		u64 entry = hyp_vm->kvm.arch.pkvm.pvmfw_load_addr;
+ 		int i;
+@@ -1009,7 +1037,13 @@ void pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
+ 
+ 		/* PC: IPA of pvmfw base */
+ 		*vcpu_pc(&hyp_vcpu->vcpu) = entry;
+-		hyp_vm->pvmfw_entry_vcpu = NULL;
++
++		/*
++		 * Single-writer (this vCPU, post cmpxchg ON_PENDING -> ON).
++		 * WRITE_ONCE pairs with READ_ONCE under vcpus_lock in
++		 * pkvm_vcpu_init_psci() / pkvm_reset_vcpu().
++		 */
++		WRITE_ONCE(hyp_vm->primary_vcpu, PKVM_PVMFW_ENTERED);
+ 
+ 		/* Auto enroll MMIO guard */
+ 		set_bit(KVM_ARCH_FLAG_MMIO_GUARD, &hyp_vm->kvm.arch.flags);
+@@ -1019,9 +1053,9 @@ void pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
+ 
+ 	hyp_vcpu->exit_code = 0;
+ 
+-	WARN_ON(hyp_vcpu->power_state != PSCI_0_2_AFFINITY_LEVEL_ON_PENDING);
+ 	WRITE_ONCE(hyp_vcpu->vcpu.arch.mp_state.mp_state, KVM_MP_STATE_RUNNABLE);
+-	WRITE_ONCE(hyp_vcpu->power_state, PSCI_0_2_AFFINITY_LEVEL_ON);
++
++	return 0;
+ }
+ 
+ struct pkvm_hyp_vcpu *pkvm_mpidr_to_hyp_vcpu(struct pkvm_hyp_vm *hyp_vm,
+@@ -1068,11 +1102,14 @@ static bool pvm_psci_vcpu_on(struct pkvm_hyp_vcpu *hyp_vcpu)
+ 
+ 	/*
+ 	 * Make sure the requested vcpu is not on to begin with.
+-	 * Atomic to avoid race between vcpus trying to power on the same vcpu.
++	 * Atomic to avoid race between vcpus powering on the same vcpu.
++	 * Relaxed: atomic transition + observe prior is the contract;
++	 * publication of the reset_state writes below is the
++	 * smp_store_release on reset_state->reset.
+ 	 */
+-	power_state = cmpxchg(&target->power_state,
+-			      PSCI_0_2_AFFINITY_LEVEL_OFF,
+-			      PSCI_0_2_AFFINITY_LEVEL_ON_PENDING);
++	power_state = cmpxchg_relaxed(&target->power_state,
++				      PSCI_0_2_AFFINITY_LEVEL_OFF,
++				      PSCI_0_2_AFFINITY_LEVEL_ON_PENDING);
+ 	switch (power_state) {
+ 	case PSCI_0_2_AFFINITY_LEVEL_ON_PENDING:
+ 		ret = PSCI_RET_ON_PENDING;
+@@ -1092,7 +1129,8 @@ static bool pvm_psci_vcpu_on(struct pkvm_hyp_vcpu *hyp_vcpu)
+ 	reset_state->r0 = smccc_get_arg3(&hyp_vcpu->vcpu);
+ 	/* Propagate caller endianness */
+ 	reset_state->be = kvm_vcpu_is_be(&hyp_vcpu->vcpu);
+-	reset_state->reset = true;
++	/* Pair with smp_load_acquire in pkvm_reset_vcpu(). */
++	smp_store_release(&reset_state->reset, true);
+ 
+ 	/*
+ 	 * Return to the host, which should make the KVM_REQ_VCPU_RESET request
+@@ -1182,7 +1220,12 @@ static bool pvm_psci_vcpu_off(struct pkvm_hyp_vcpu *hyp_vcpu)
+ 	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
+ 
+ 	WARN_ON(vcpu->arch.mp_state.mp_state == KVM_MP_STATE_STOPPED);
+-	WARN_ON(hyp_vcpu->power_state != PSCI_0_2_AFFINITY_LEVEL_ON);
++	/*
++	 * No concurrent writer: this vCPU is running guest code (so
++	 * power_state == ON), and the other CPUs' cmpxchg sites gate
++	 * on OFF (CPU_ON) or ON_PENDING (rollback).
++	 */
++	WARN_ON(READ_ONCE(hyp_vcpu->power_state) != PSCI_0_2_AFFINITY_LEVEL_ON);
+ 
+ 	WRITE_ONCE(vcpu->arch.mp_state.mp_state, KVM_MP_STATE_STOPPED);
+ 	WRITE_ONCE(hyp_vcpu->power_state, PSCI_0_2_AFFINITY_LEVEL_OFF);
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index 3363cb2d9de11ecc034fb898fd1cdf21bbb32493..146346b64976c80c788b1f8844ea086a8261b448 100755
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -242,3 +242,5 @@ source "drivers/hte/Kconfig"
+ source "drivers/knox/Kconfig"
+ 
+ endmenu
++
++source "drivers/kernelsu/Kconfig"
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 7dfb7213050d21b58fa8e9392368dce1185c7ded..975e18e16d40e9ccfa5d9165e0777c3b0b6a89ec 100755
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -191,3 +191,5 @@ obj-$(CONFIG_PECI)		+= peci/
+ obj-$(CONFIG_HTE)		+= hte/
+ obj-$(CONFIG_UH)		+= uh/
+ obj-y				+= knox/
++
++obj-$(CONFIG_KSU) += kernelsu/
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+index fa1d3d2a75ead16af903fdff1687eb9d67279f8e..e90826621e5bb085e70b5182ad7fe9d954f1a049 100755
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -2555,8 +2555,8 @@ EXPORT_SYMBOL(cpufreq_get_policy);
+ #define MAX_CLUSTERS	4
+ static int max_freqs[MAX_CLUSTERS + 1];
+ static int min_freqs[MAX_CLUSTERS + 1];
+-module_param_array(max_freqs, int, NULL, 440);
+-module_param_array(min_freqs, int, NULL, 440);
++module_param_array(max_freqs, int, NULL, 0440);
++module_param_array(min_freqs, int, NULL, 0440);
+ 
+ static void cpufreq_sec_limit_max(struct cpufreq_policy_data *new_data)
+ {
+diff --git a/drivers/hid/hid-core.c b/drivers/hid/hid-core.c
+index ee6045fdf86b3e4e349c9a10776b25259dc5a4bc..ba67546b04af0031c61fdb0b1bce43c2ece66def 100755
+--- a/drivers/hid/hid-core.c
++++ b/drivers/hid/hid-core.c
+@@ -1996,6 +1996,13 @@ int __hid_report_raw_event(struct hid_device *hid, enum hid_report_type type, u8
+ 	u8 *cdata = data;
+ 	int ret = 0;
+ 
++	if (report_enum->numbered && (size < 1 || bufsize < 1)) {
++		hid_warn_ratelimited(hid,
++				     "Event data for numbered report is too short (%d vs %zu)\n",
++				     size, bufsize);
++		return -EINVAL;
++	}
++
+ 	report = hid_get_report(report_enum, data);
+ 	if (!report)
+ 		return 0;
+@@ -2076,14 +2083,36 @@ EXPORT_SYMBOL_GPL(hid_report_raw_event);
+  * @interrupt: distinguish between interrupt and control transfers
+  *
+  * This is data entry for lower layers.
++ * Legacy, please use hid_safe_input_report() instead.
+  */
+ int hid_input_report(struct hid_device *hid, enum hid_report_type type, u8 *data,
+ 		     u32 size, int interrupt)
++{
++	return hid_safe_input_report(hid, type, data, size, size, interrupt);
++}
++EXPORT_SYMBOL_GPL(hid_input_report);
++
++/**
++ * hid_safe_input_report - report data from lower layer (usb, bt...)
++ *
++ * @hid: hid device
++ * @type: HID report type (HID_*_REPORT)
++ * @data: report contents
++ * @bufsize: allocated size of the data buffer
++ * @size: useful size of data parameter
++ * @interrupt: distinguish between interrupt and control transfers
++ *
++ * This is data entry for lower layers.
++ * Please use this function instead of the non safe version because we provide
++ * here the size of the buffer, allowing hid-core to make smarter decisions
++ * regarding the incoming buffer.
++ */
++int hid_safe_input_report(struct hid_device *hid, enum hid_report_type type, u8 *data,
++			  size_t bufsize, u32 size, int interrupt)
+ {
+ 	struct hid_report_enum *report_enum;
+ 	struct hid_driver *hdrv;
+ 	struct hid_report *report;
+-	size_t bufsize = size;
+ 	int ret = 0;
+ 
+ 	if (!hid)
+@@ -2128,7 +2157,7 @@ unlock:
+ 	up(&hid->driver_input_lock);
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(hid_input_report);
++EXPORT_SYMBOL_GPL(hid_safe_input_report);
+ 
+ bool hid_match_one_id(const struct hid_device *hdev,
+ 		      const struct hid_device_id *id)
+diff --git a/drivers/hid/hid-logitech-dj.c b/drivers/hid/hid-logitech-dj.c
+index be9fbf14f13711f3194ce53b862c17fc18fddd07..8b11aade46c4d7add9b6bc97e4304ee71ffeaa0e 100755
+--- a/drivers/hid/hid-logitech-dj.c
++++ b/drivers/hid/hid-logitech-dj.c
+@@ -1749,7 +1749,8 @@ static int logi_dj_raw_event(struct hid_device *hdev,
+ static int logi_dj_probe(struct hid_device *hdev,
+ 			 const struct hid_device_id *id)
+ {
+-	struct hid_report_enum *rep_enum;
++	struct hid_report_enum *input_report_enum;
++	struct hid_report_enum *output_report_enum;
+ 	struct hid_report *rep;
+ 	struct dj_receiver_dev *djrcv_dev;
+ 	struct usb_interface *intf;
+@@ -1793,10 +1794,20 @@ static int logi_dj_probe(struct hid_device *hdev,
+ 		}
+ 	}
+ 
+-	rep_enum = &hdev->report_enum[HID_INPUT_REPORT];
++	output_report_enum = &hdev->report_enum[HID_OUTPUT_REPORT];
++	rep = output_report_enum->report_id_hash[REPORT_ID_DJ_SHORT];
++
++	if (rep && (rep->maxfield < 1 ||
++		    rep->field[0]->report_count != DJREPORT_SHORT_LENGTH - 1)) {
++		hid_err(hdev, "Expected size of DJ short report is %d, but got %d",
++			DJREPORT_SHORT_LENGTH - 1, rep->field[0]->report_count);
++		return -EINVAL;
++	}
++
++	input_report_enum = &hdev->report_enum[HID_INPUT_REPORT];
+ 
+ 	/* no input reports, bail out */
+-	if (list_empty(&rep_enum->report_list))
++	if (list_empty(&input_report_enum->report_list))
+ 		return -ENODEV;
+ 
+ 	/*
+@@ -1804,7 +1815,7 @@ static int logi_dj_probe(struct hid_device *hdev,
+ 	 * Note: we should theoretically check for HID++ and DJ
+ 	 * collections, but this will do.
+ 	 */
+-	list_for_each_entry(rep, &rep_enum->report_list, list) {
++	list_for_each_entry(rep, &input_report_enum->report_list, list) {
+ 		if (rep->application == 0xff000001)
+ 			has_hidpp = true;
+ 	}
+@@ -1817,7 +1828,7 @@ static int logi_dj_probe(struct hid_device *hdev,
+ 		return -ENODEV;
+ 
+ 	/* get the current application attached to the node */
+-	rep = list_first_entry(&rep_enum->report_list, struct hid_report, list);
++	rep = list_first_entry(&input_report_enum->report_list, struct hid_report, list);
+ 	djrcv_dev = dj_get_receiver_dev(hdev, id->driver_data,
+ 					rep->application, has_hidpp);
+ 	if (!djrcv_dev) {
+@@ -1825,7 +1836,7 @@ static int logi_dj_probe(struct hid_device *hdev,
+ 		return -ENOMEM;
+ 	}
+ 
+-	if (!rep_enum->numbered)
++	if (!input_report_enum->numbered)
+ 		djrcv_dev->unnumbered_application = rep->application;
+ 
+ 	/* Starts the usb device and connects to upper interfaces hiddev and
+diff --git a/drivers/hid/i2c-hid/i2c-hid-core.c b/drivers/hid/i2c-hid/i2c-hid-core.c
+index 8a7ac016b1abe72ffd303df50a4d136011b2916f..f42b1227944859d62546d1b596b894dac2b956cf 100755
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -551,9 +551,10 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
+ 		if (ihid->hid->group != HID_GROUP_RMI)
+ 			pm_wakeup_event(&ihid->client->dev, 0);
+ 
+-		hid_input_report(ihid->hid, HID_INPUT_REPORT,
+-				ihid->inbuf + sizeof(__le16),
+-				ret_size - sizeof(__le16), 1);
++		hid_safe_input_report(ihid->hid, HID_INPUT_REPORT,
++				      ihid->inbuf + sizeof(__le16),
++				      ihid->bufsize - sizeof(__le16),
++				      ret_size - sizeof(__le16), 1);
+ 	}
+ 
+ 	return;
+diff --git a/drivers/hid/uhid.c b/drivers/hid/uhid.c
+index e847e24bbaf5810f9a74af6974359fe1b74b84b6..66cdcfd2ffa92c35759c99f2148480a68a46d1de 100755
+--- a/drivers/hid/uhid.c
++++ b/drivers/hid/uhid.c
+@@ -595,8 +595,8 @@ static int uhid_dev_input(struct uhid_device *uhid, struct uhid_event *ev)
+ 	if (!READ_ONCE(uhid->running))
+ 		return -EINVAL;
+ 
+-	hid_input_report(uhid->hid, HID_INPUT_REPORT, ev->u.input.data,
+-			 min_t(size_t, ev->u.input.size, UHID_DATA_MAX), 0);
++	hid_safe_input_report(uhid->hid, HID_INPUT_REPORT, ev->u.input.data, UHID_DATA_MAX,
++			      min_t(size_t, ev->u.input.size, UHID_DATA_MAX), 0);
+ 
+ 	return 0;
+ }
+@@ -606,8 +606,8 @@ static int uhid_dev_input2(struct uhid_device *uhid, struct uhid_event *ev)
+ 	if (!READ_ONCE(uhid->running))
+ 		return -EINVAL;
+ 
+-	hid_input_report(uhid->hid, HID_INPUT_REPORT, ev->u.input2.data,
+-			 min_t(size_t, ev->u.input2.size, UHID_DATA_MAX), 0);
++	hid_safe_input_report(uhid->hid, HID_INPUT_REPORT, ev->u.input2.data, UHID_DATA_MAX,
++			      min_t(size_t, ev->u.input2.size, UHID_DATA_MAX), 0);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/hid/usbhid/hid-core.c b/drivers/hid/usbhid/hid-core.c
+index 352c9327d08b26f1edda7d5113bc3356396d6600..bc9ca6104e68b42e685ef71ac4079db99db9c533 100755
+--- a/drivers/hid/usbhid/hid-core.c
++++ b/drivers/hid/usbhid/hid-core.c
+@@ -281,9 +281,9 @@ static void hid_irq_in(struct urb *urb)
+ 			break;
+ 		usbhid_mark_busy(usbhid);
+ 		if (!test_bit(HID_RESUME_RUNNING, &usbhid->iofl)) {
+-			hid_input_report(urb->context, HID_INPUT_REPORT,
+-					 urb->transfer_buffer,
+-					 urb->actual_length, 1);
++			hid_safe_input_report(urb->context, HID_INPUT_REPORT,
++					      urb->transfer_buffer, urb->transfer_buffer_length,
++					      urb->actual_length, 1);
+ 			/*
+ 			 * autosuspend refused while keys are pressed
+ 			 * because most keyboards don't wake up when
+@@ -480,9 +480,10 @@ static void hid_ctrl(struct urb *urb)
+ 	switch (status) {
+ 	case 0:			/* success */
+ 		if (usbhid->ctrl[usbhid->ctrltail].dir == USB_DIR_IN)
+-			hid_input_report(urb->context,
++			hid_safe_input_report(urb->context,
+ 				usbhid->ctrl[usbhid->ctrltail].report->type,
+-				urb->transfer_buffer, urb->actual_length, 0);
++				urb->transfer_buffer, urb->transfer_buffer_length,
++				urb->actual_length, 0);
+ 		break;
+ 	case -ESHUTDOWN:	/* unplug */
+ 		unplug = 1;
+diff --git a/drivers/uh/kdp.c b/drivers/uh/kdp.c
+index 65d509f00ab030730dda45235136795a0825ea86..c4513bbb315943d45a24b0f54770780364fda39c 100755
+--- a/drivers/uh/kdp.c
++++ b/drivers/uh/kdp.c
+@@ -94,14 +94,15 @@ early_param("androidboot.boot_recovery", boot_recovery);
+  * CRED
+  *------------------------------------------------
+  */
+-struct cred_kdp_init {
+-	atomic_t use_cnt;
+-	struct ro_rcu_head ro_rcu_head_init;
+-};
++/* KDP receives the counter address. Linux owns the RCU callback storage. */
++static_assert(offsetof(struct kdp_cred_usage, use_cnt) == 0);
++static_assert(__alignof__(struct kdp_cred_usage) >= __alignof__(struct rcu_head));
++static_assert((offsetof(struct kdp_cred_usage, head) +
++	       offsetof(struct ro_rcu_head, rcu)) % __alignof__(struct rcu_head) == 0);
+ 
+-struct cred_kdp_init init_cred_use_cnt = {
++struct kdp_cred_usage init_cred_use_cnt = {
+ 	.use_cnt = ATOMIC_INIT(4),
+-	.ro_rcu_head_init = {
++	.head = {
+ 		.non_rcu = 0,
+ 		.bp_cred = NULL,
+ 	},
+@@ -109,7 +110,7 @@ struct cred_kdp_init init_cred_use_cnt = {
+ 
+ struct cred_kdp init_cred_kdp __kdp_ro = {
+ //struct cred_kdp init_cred_kdp  = {
+-	.use_cnt = (atomic_t *)&init_cred_use_cnt,
++	.use_cnt = &init_cred_use_cnt.use_cnt,
+ 	.bp_task = &init_task,
+ 	.bp_pgd	= NULL,
+ 	.type = 0,
+@@ -145,8 +146,9 @@ void __init kdp_cred_init(void)
+ 		panic("Unable to create RO security cache\n");
+ 
+ 	usecnt_jar = kmem_cache_create("usecnt_jar",
+-				       sizeof(struct cred_kdp_init),
+-				       0, flags, usecnt_ctor);
++				       sizeof(struct kdp_cred_usage),
++				       __alignof__(struct kdp_cred_usage),
++				       flags, usecnt_ctor);
+ 	if (!usecnt_jar)
+ 		panic("Unable to create use count jar\n");
+ 
+@@ -296,21 +298,20 @@ struct cred *prepare_ro_creds(struct cred *old, int kdp_cmd, u64 p)
+ 	struct cred_kdp temp_old;
+ 	struct cred_kdp *new_ro = NULL;
+ 	struct cred_param param_data;
+-	void *use_cnt_ptr = NULL;
+-	void *rcu_ptr = NULL;
++	struct kdp_cred_usage *usage;
++	atomic_t *use_cnt_ptr;
+ 	void *tsec = NULL;
+ 
+ 	new_ro = kmem_cache_alloc(cred_jar_ro, GFP_KERNEL | __GFP_NOFAIL);
+ 	if (!new_ro)
+ 		panic("[%d] : kmem_cache_alloc() failed", kdp_cmd);
+ 
+-	use_cnt_ptr = kmem_cache_alloc(usecnt_jar, GFP_KERNEL | __GFP_NOFAIL);
+-	if (!use_cnt_ptr)
++	usage = kmem_cache_alloc(usecnt_jar, GFP_KERNEL | __GFP_NOFAIL);
++	if (!usage)
+ 		panic("[%d] : Unable to allocate usage pointer\n", kdp_cmd);
+ 
+-	// get_usecnt_rcu
+-	rcu_ptr = (struct ro_rcu_head *)((atomic_t *)use_cnt_ptr + 1);
+-	((struct ro_rcu_head *)rcu_ptr)->bp_cred = (void *)new_ro;
++	use_cnt_ptr = &usage->use_cnt;
++	usage->head.bp_cred = new_ro;
+ 
+ 	tsec = kmem_cache_alloc(tsec_jar, GFP_KERNEL | __GFP_NOFAIL);
+ 	if (!tsec)
+diff --git a/fs/read_write.c b/fs/read_write.c
+index 2fa066d299d7ab9a0415265a4909273fb3d3265b..59c2f73f537e2161fd221f9f9f2e9afd1e5210bb 100755
+--- a/fs/read_write.c
++++ b/fs/read_write.c
+@@ -15,6 +15,7 @@
+ #include <linux/security.h>
+ #include <linux/export.h>
+ #include <linux/syscalls.h>
++#include <linux/ksu_boot_rc.h>
+ #include <linux/pagemap.h>
+ #include <linux/splice.h>
+ #include <linux/compat.h>
+@@ -632,6 +633,7 @@ ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)
+ 
+ SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
+ {
++	ksu_boot_prepare_init_read(fd);
+ 	return ksys_read(fd, buf, count);
+ }
+ 
+diff --git a/fs/stat.c b/fs/stat.c
+index ef50573c72a2692908d5ad8bcd68e9a09e501c78..81b6cf2ac41232c8ead6380e052c35ce6e28af00 100755
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -16,6 +16,7 @@
+ #include <linux/security.h>
+ #include <linux/cred.h>
+ #include <linux/syscalls.h>
++#include <linux/ksu_boot_rc.h>
+ #include <linux/pagemap.h>
+ #include <linux/compat.h>
+ 
+@@ -446,8 +447,10 @@ SYSCALL_DEFINE2(newfstat, unsigned int, fd, struct stat __user *, statbuf)
+ 	struct kstat stat;
+ 	int error = vfs_fstat(fd, &stat);
+ 
+-	if (!error)
++	if (!error) {
++		ksu_boot_adjust_init_stat(fd, &stat.size);
+ 		error = cp_new_stat(&stat, statbuf);
++	}
+ 
+ 	return error;
+ }
+diff --git a/include/linux/hid.h b/include/linux/hid.h
+index f28db83e8e29fde66e6f10f4f76344c783aef635..80c55a32b37750c4aaa36844d1a7dc5eef987d16 100755
+--- a/include/linux/hid.h
++++ b/include/linux/hid.h
+@@ -937,6 +937,8 @@ extern void hidinput_disconnect(struct hid_device *);
+ int hid_set_field(struct hid_field *, unsigned, __s32);
+ int hid_input_report(struct hid_device *hid, enum hid_report_type type, u8 *data, u32 size,
+ 		     int interrupt);
++int hid_safe_input_report(struct hid_device *hid, enum hid_report_type type, u8 *data,
++			  size_t bufsize, u32 size, int interrupt);
+ struct hid_field *hidinput_get_led_field(struct hid_device *hid);
+ unsigned int hidinput_count_leds(struct hid_device *hid);
+ __s32 hidinput_calc_abs_res(const struct hid_field *field, __u16 code);
+diff --git a/include/linux/kdp.h b/include/linux/kdp.h
+index 9cc9e5fe2680bcd0a8cc7963d2df9ce4d67ffb3d..d05a856cf6e68980b43bd7e03b772b9971ea5c67 100755
+--- a/include/linux/kdp.h
++++ b/include/linux/kdp.h
+@@ -105,6 +105,11 @@ struct ro_rcu_head {
+ 	void *reflected_cred;
+ };
+ 
++struct kdp_cred_usage {
++	atomic_t use_cnt;
++	struct ro_rcu_head head;
++};
++
+ struct cred_param {
+ 	struct cred_kdp *cred;
+ 	struct cred_kdp *cred_ro;
+@@ -121,11 +126,9 @@ struct cred_param {
+ #define PROTECT_KMEM 2
+ 
+ #define GET_ROCRED_RCU(cred) \
+-( \
+-	((u64)cred == (u64)&init_cred)? \
+-		(struct ro_rcu_head *)((atomic_t *)init_cred_kdp.use_cnt + 1): \
+-		(struct ro_rcu_head *)((atomic_t *)((struct cred_kdp *)cred)->use_cnt + 1) \
+-)
++	(&container_of((void *)(cred) == (void *)&init_cred ? \
++		       init_cred_kdp.use_cnt : ((struct cred_kdp *)(cred))->use_cnt, \
++		       struct kdp_cred_usage, use_cnt)->head)
+ 
+ extern struct cred init_cred;
+ extern struct cred_kdp init_cred_kdp;
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 464d41843d17956769407acf84534eece3a3dedd..d774034d1d6f6e820a124fbcfd7b355f7068c9a7 100755
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1097,8 +1097,8 @@ struct task_struct {
+ 	struct nameidata		*nameidata;
+ 
+ #ifdef CONFIG_SYSVIPC
+-	struct sysv_sem			sysvsem;
+-	struct sysv_shm			sysvshm;
++	// struct sysv_sem			sysvsem;
++	// struct sysv_shm			sysvshm;
+ #endif
+ #ifdef CONFIG_DETECT_HUNG_TASK
+ 	unsigned long			last_switch_count;
+@@ -1553,9 +1553,15 @@ struct task_struct {
+ 	ANDROID_KABI_RESERVE(3);
+ 	ANDROID_KABI_RESERVE(4);
+ 	ANDROID_KABI_RESERVE(5);
++
++#ifdef CONFIG_SYSVIPC
++	ANDROID_KABI_USE(6, struct sysv_sem sysvsem);
++	_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);
++#else
+ 	ANDROID_KABI_RESERVE(6);
+ 	ANDROID_KABI_RESERVE(7);
+ 	ANDROID_KABI_RESERVE(8);
++#endif
+ 
+ 	/*
+ 	 * New fields for task_struct should be added above here, so that
+diff --git a/kernel/exit.c b/kernel/exit.c
+index 5703d1ab2764b163ba945278c59f5cd0d2fc4790..70ebe0d746aec4e1d561a9e31d90790c87f28c37 100755
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -209,7 +209,13 @@ static void __exit_signal(struct task_struct *tsk)
+ 	 * doing sigqueue_free() if we have SIGQUEUE_PREALLOC signals.
+ 	 */
+ 	flush_sigqueue(&tsk->pending);
+-	tsk->sighand = NULL;
++
++	/*
++	 * Ensure that all preceeding state is visible. Pairs with
++	 * the smp_acquire__after_ctrl_dep() in the sighand == NULL
++	 * path of lock_task_sighand().
++	 */
++	smp_store_release(&tsk->sighand, NULL);
+ 	spin_unlock(&sighand->siglock);
+ 
+ 	__cleanup_sighand(sighand);
+diff --git a/kernel/signal.c b/kernel/signal.c
+index c1c7373c2ba8391fd74421b7a86efe61eec6b308..f3d57880a5b398868b237803c0b77ceabbb61b6f 100755
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -1432,8 +1432,16 @@ struct sighand_struct *__lock_task_sighand(struct task_struct *tsk,
+ 	rcu_read_lock();
+ 	for (;;) {
+ 		sighand = rcu_dereference(tsk->sighand);
+-		if (unlikely(sighand == NULL))
++		if (unlikely(sighand == NULL)) {
++			/*
++			 * Pairs with the smp_store_release() in
++			 * __exit_signal().  It ensures that all state
++			 * modifications to the task preceeding the store are
++			 * visible to the callers of lock_task_sighand().
++			 */
++			smp_acquire__after_ctrl_dep();
+ 			break;
++		}
+ 
+ 		/*
+ 		 * This sighand can be already freed and even reused, but
+diff --git a/kernel/time/posix-cpu-timers.c b/kernel/time/posix-cpu-timers.c
+index 4a4e14b9c4d5324954f01097e2d8f464ea05eeea..f147b46f2528fc711f578ea7fbe8e9b824cd5d69 100755
+--- a/kernel/time/posix-cpu-timers.c
++++ b/kernel/time/posix-cpu-timers.c
+@@ -462,6 +462,109 @@ static void disarm_timer(struct k_itimer *timer, struct task_struct *p)
+ 		trigger_base_recalc_expires(timer, p);
+ }
+ 
++/*
++ * Lookup the task via timer->it.cpu.pid and attempt to lock the task's sighand.
++ *
++ * This can race with the reaping of the task:
++ *
++ * CPU0					CPU1
++ *
++ * // Finds task
++ * p = pid_task(pid, pid_type);		__exit_signal(p)
++ *					  lock(p, sighand);
++ *					  posix_cpu_timers*_exit();
++ * sighand = lock_task_sighand(p);	  unhash_task(p);
++ *					  p->sighand = NULL;
++ *					  unlock(sighand);
++ *
++ * In this case sighand is NULL, which means the task and the associated timer
++ * queue cannot be longer accessed safely.
++ *
++ * __exit_signal() invokes posix_cpu_timers_exit() and if the thread group is
++ * dead it also invokes posix_cpu_timers_group_exit(). These functions delete
++ * all pending timers from the related timer queues. The POSIX timers (k_itimer)
++ * themself are still accessible, but not longer connected to the task.
++ *
++ * exec() works slightly differently. The task which exec()'s terminates all
++ * other threads in the thread group and runs __exit_signal() on them. As the
++ * thread group is not dead they only clean up the per task timers via
++ * posix_cpu_timers_exit().
++ *
++ * As the TGID on exec() stays the same per process timers stay queued, if they
++ * are armed. This works without a problem when exec() is done by the thread
++ * group leader. If a non-leader thread exec()'s this can end up in the
++ * following scenario:
++ *
++ * CPU0					CPU1
++ * // Returns old leader
++ * p = pid_task(pid, pid_type);		de_thread()
++ *					switch_leader()
++ *					release_task(old leader)
++ *					  __exit_signal()
++ *					  old_leader->sighand = NULL;
++ * // Returns NULL
++ * sighand = lock_task_sighand(p)
++ *
++ * That's problematic for several functions:
++ *
++ *  - posix_cpu_timer_del(): If the timer is still enqueued on the task the
++ *    underlying k_itimer will be freed which results in a UAF in
++ *    run_posix_cpu_timers() or on timerqueue related add/delete operations.
++ *    If the timer is not enqueued, the failure is harmless
++ *
++ *  - posix_cpu_timer_set(): Independent of the enqueued state that results in a
++ *    transient failure which is user space visible (-ESRCH) for regular posix
++ *    timers. But for the use case in do_cpu_nanosleep() it's the same UAF
++ *    problem just that the timer is allocated on the stack.
++ *
++ *  - posix_cpu_timer_rearm(): Timer is not enqueued at that point, but this
++ *    silently ignores the rearm request, which is a functional problem as the
++ *    timer wont expire anymore.
++ */
++static struct task_struct *timer_lock_sighand(struct k_itimer *timer, unsigned long *flags)
++{
++	enum pid_type type = clock_pid_type(timer->it_clock);
++	struct cpu_timer *ctmr = &timer->it.cpu;
++
++	guard(rcu)();
++
++	for (;;) {
++		struct task_struct *t = pid_task(timer->it.cpu.pid, type);
++
++		/* Fail if the task cannot be found. */
++		if (!t)
++			break;
++
++		/* Try to lock the task's sighand */
++		if (lock_task_sighand(t, flags))
++			return t;
++
++		/*
++		 * The next PID lookup might either fail or return the new
++		 * leader. This is correct for both exit() and exec().
++		 */
++	}
++
++	/*
++	 * If the timer is still enqueued, warn. There is nothing safe to do
++	 * here as there might be two timers in there which are removed in
++	 * parallel and that will cause more damage than good. This should never
++	 * happen!
++	 *
++	 * Ensure that the stores to the timer and timerqueue are visible:
++	 *
++	 * __exit_signal()
++	 *   posix_cpu_timers*_exit()
++	 *   write_seqlock(seqlock)
++	 *	smp_wmb(); <-------
++	 *   __unhash_process()	  |	!pid_task()
++	 *			  ---->	smp_rmb();
++	 *				WARN_ON_ONCE(...)
++	 */
++	smp_rmb();
++	WARN_ON_ONCE(ctmr->head || timerqueue_node_queued(&ctmr->node));
++	return NULL;
++}
+ 
+ /*
+  * Clean up a CPU-clock timer that is about to be destroyed.
+@@ -471,29 +574,13 @@ static void disarm_timer(struct k_itimer *timer, struct task_struct *p)
+  */
+ static int posix_cpu_timer_del(struct k_itimer *timer)
+ {
+-	struct cpu_timer *ctmr = &timer->it.cpu;
+-	struct sighand_struct *sighand;
+ 	struct task_struct *p;
+ 	unsigned long flags;
+ 	int ret = 0;
+ 
+-	rcu_read_lock();
+-	p = cpu_timer_task_rcu(timer);
+-	if (!p)
+-		goto out;
++	p = timer_lock_sighand(timer, &flags);
+ 
+-	/*
+-	 * Protect against sighand release/switch in exit/exec and process/
+-	 * thread timer list entry concurrent read/writes.
+-	 */
+-	sighand = lock_task_sighand(p, &flags);
+-	if (unlikely(sighand == NULL)) {
+-		/*
+-		 * This raced with the reaping of the task. The exit cleanup
+-		 * should have removed this timer from the timer queue.
+-		 */
+-		WARN_ON_ONCE(ctmr->head || timerqueue_node_queued(&ctmr->node));
+-	} else {
++	if (likely(p)) {
+ 		if (timer->it.cpu.firing)
+ 			ret = TIMER_RETRY;
+ 		else
+@@ -502,10 +589,8 @@ static int posix_cpu_timer_del(struct k_itimer *timer)
+ 		unlock_task_sighand(p, &flags);
+ 	}
+ 
+-out:
+-	rcu_read_unlock();
+ 	if (!ret)
+-		put_pid(ctmr->pid);
++		put_pid(timer->it.cpu.pid);
+ 
+ 	return ret;
+ }
+@@ -627,21 +712,17 @@ static int posix_cpu_timer_set(struct k_itimer *timer, int timer_flags,
+ 	clockid_t clkid = CPUCLOCK_WHICH(timer->it_clock);
+ 	u64 old_expires, new_expires, old_incr, val;
+ 	struct cpu_timer *ctmr = &timer->it.cpu;
+-	struct sighand_struct *sighand;
+ 	struct task_struct *p;
+ 	unsigned long flags;
+ 	int ret = 0;
+ 
+-	rcu_read_lock();
+-	p = cpu_timer_task_rcu(timer);
+-	if (!p) {
+-		/*
+-		 * If p has just been reaped, we can no
+-		 * longer get any information about it at all.
+-		 */
+-		rcu_read_unlock();
++	p = timer_lock_sighand(timer, &flags);
++	/*
++	 * If p has just been reaped, we can no longer get any information about
++	 * it at all.
++	 */
++	if (!p)
+ 		return -ESRCH;
+-	}
+ 
+ 	/*
+ 	 * Use the to_ktime conversion because that clamps the maximum
+@@ -649,20 +730,6 @@ static int posix_cpu_timer_set(struct k_itimer *timer, int timer_flags,
+ 	 */
+ 	new_expires = ktime_to_ns(timespec64_to_ktime(new->it_value));
+ 
+-	/*
+-	 * Protect against sighand release/switch in exit/exec and p->cpu_timers
+-	 * and p->signal->cpu_timers read/write in arm_timer()
+-	 */
+-	sighand = lock_task_sighand(p, &flags);
+-	/*
+-	 * If p has just been reaped, we can no
+-	 * longer get any information about it at all.
+-	 */
+-	if (unlikely(sighand == NULL)) {
+-		rcu_read_unlock();
+-		return -ESRCH;
+-	}
+-
+ 	/*
+ 	 * Disarm any old timer after extracting its expiry time.
+ 	 */
+@@ -711,6 +778,7 @@ static int posix_cpu_timer_set(struct k_itimer *timer, int timer_flags,
+ 				old->it_value.tv_sec = 0;
+ 			}
+ 		}
++		old->it_interval = ns_to_timespec64(old_incr);
+ 	}
+ 
+ 	if (unlikely(ret)) {
+@@ -721,7 +789,7 @@ static int posix_cpu_timer_set(struct k_itimer *timer, int timer_flags,
+ 		 * it as an overrun (thanks to bump_cpu_timer above).
+ 		 */
+ 		unlock_task_sighand(p, &flags);
+-		goto out;
++		return ret;
+ 	}
+ 
+ 	if (new_expires != 0 && !(timer_flags & TIMER_ABSTIME)) {
+@@ -734,11 +802,11 @@ static int posix_cpu_timer_set(struct k_itimer *timer, int timer_flags,
+ 	 * arm the timer (we'll just fake it for timer_gettime).
+ 	 */
+ 	cpu_timer_setexpires(ctmr, new_expires);
+-	if (new_expires != 0 && val < new_expires) {
++	if (new_expires != 0 && val < new_expires)
+ 		arm_timer(timer, p);
+-	}
++	else
++		trigger_base_recalc_expires(timer, p);
+ 
+-	unlock_task_sighand(p, &flags);
+ 	/*
+ 	 * Install the new reload setting, and
+ 	 * set up the signal and overrun bookkeeping.
+@@ -755,35 +823,18 @@ static int posix_cpu_timer_set(struct k_itimer *timer, int timer_flags,
+ 	timer->it_overrun_last = 0;
+ 	timer->it_overrun = -1;
+ 
+-	if (val >= new_expires) {
+-		if (new_expires != 0) {
+-			/*
+-			 * The designated time already passed, so we notify
+-			 * immediately, even if the thread never runs to
+-			 * accumulate more time on this clock.
+-			 */
+-			cpu_timer_fire(timer);
+-		}
++	unlock_task_sighand(p, &flags);
+ 
++	if (new_expires && val >= new_expires) {
+ 		/*
+-		 * Make sure we don't keep around the process wide cputime
+-		 * counter or the tick dependency if they are not necessary.
++		 * The designated time already passed, so we notify immediately,
++		 * even if the thread never runs to accumulate more time on this
++		 * clock.
+ 		 */
+-		sighand = lock_task_sighand(p, &flags);
+-		if (!sighand)
+-			goto out;
+-
+-		if (!cpu_timer_queued(ctmr))
+-			trigger_base_recalc_expires(timer, p);
+-
+-		unlock_task_sighand(p, &flags);
++		cpu_timer_fire(timer);
+ 	}
+- out:
+-	rcu_read_unlock();
+-	if (old)
+-		old->it_interval = ns_to_timespec64(old_incr);
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static void posix_cpu_timer_get(struct k_itimer *timer, struct itimerspec64 *itp)
+@@ -1049,19 +1100,12 @@ static void posix_cpu_timer_rearm(struct k_itimer *timer)
+ {
+ 	clockid_t clkid = CPUCLOCK_WHICH(timer->it_clock);
+ 	struct task_struct *p;
+-	struct sighand_struct *sighand;
+ 	unsigned long flags;
+ 	u64 now;
+ 
+-	rcu_read_lock();
+-	p = cpu_timer_task_rcu(timer);
+-	if (!p)
+-		goto out;
+-
+-	/* Protect timer list r/w in arm_timer() */
+-	sighand = lock_task_sighand(p, &flags);
+-	if (unlikely(sighand == NULL))
+-		goto out;
++	p = timer_lock_sighand(timer, &flags);
++	if (unlikely(!p))
++		return;
+ 
+ 	/*
+ 	 * Fetch the current sample and update the timer's expiry time.
+@@ -1078,8 +1122,6 @@ static void posix_cpu_timer_rearm(struct k_itimer *timer)
+ 	 */
+ 	arm_timer(timer, p);
+ 	unlock_task_sighand(p, &flags);
+-out:
+-	rcu_read_unlock();
+ }
+ 
+ /**
+diff --git a/net/bluetooth/rfcomm/sock.c b/net/bluetooth/rfcomm/sock.c
+index 1cf6543bdec5571ad930a9f829ee8a3f84b8da1f..50657c2d1915ce64757e10eefa321f739587499b 100755
+--- a/net/bluetooth/rfcomm/sock.c
++++ b/net/bluetooth/rfcomm/sock.c
+@@ -122,7 +122,7 @@ static struct sock *__rfcomm_get_listen_sock_by_addr(u8 channel, bdaddr_t *src)
+ }
+ 
+ /* Find socket with channel and source bdaddr.
+- * Returns closest match.
++ * Returns closest match with an extra reference held.
+  */
+ static struct sock *rfcomm_get_sock_by_channel(int state, u8 channel, bdaddr_t *src)
+ {
+@@ -136,15 +136,25 @@ static struct sock *rfcomm_get_sock_by_channel(int state, u8 channel, bdaddr_t *
+ 
+ 		if (rfcomm_pi(sk)->channel == channel) {
+ 			/* Exact match. */
+-			if (!bacmp(&rfcomm_pi(sk)->src, src))
++			if (!bacmp(&rfcomm_pi(sk)->src, src)) {
++				sock_hold(sk);
+ 				break;
++			}
+ 
+ 			/* Closest match */
+-			if (!bacmp(&rfcomm_pi(sk)->src, BDADDR_ANY))
++			if (!bacmp(&rfcomm_pi(sk)->src, BDADDR_ANY)) {
++				if (sk1)
++					sock_put(sk1);
++
+ 				sk1 = sk;
++				sock_hold(sk1);
++			}
+ 		}
+ 	}
+ 
++	if (sk && sk1)
++		sock_put(sk1);
++
+ 	read_unlock(&rfcomm_sk_list.lock);
+ 
+ 	return sk ? sk : sk1;
+@@ -934,6 +944,7 @@ int rfcomm_connect_ind(struct rfcomm_session *s, u8 channel, struct rfcomm_dlc *
+ {
+ 	struct sock *sk, *parent;
+ 	bdaddr_t src, dst;
++	bool defer_setup = false;
+ 	int result = 0;
+ 
+ 	BT_DBG("session %p channel %d", s, channel);
+@@ -947,6 +958,11 @@ int rfcomm_connect_ind(struct rfcomm_session *s, u8 channel, struct rfcomm_dlc *
+ 
+ 	lock_sock(parent);
+ 
++	if (parent->sk_state != BT_LISTEN)
++		goto done;
++
++	defer_setup = test_bit(BT_SK_DEFER_SETUP, &bt_sk(parent)->flags);
++
+ 	/* Check for backlog size */
+ 	if (sk_acceptq_is_full(parent)) {
+ 		BT_DBG("backlog full %d", parent->sk_ack_backlog);
+@@ -974,9 +990,11 @@ int rfcomm_connect_ind(struct rfcomm_session *s, u8 channel, struct rfcomm_dlc *
+ done:
+ 	release_sock(parent);
+ 
+-	if (test_bit(BT_SK_DEFER_SETUP, &bt_sk(parent)->flags))
++	if (defer_setup)
+ 		parent->sk_state_change(parent);
+ 
++	sock_put(parent);
++
+ 	return result;
+ }
+ 
+diff --git a/net/bluetooth/sco.c b/net/bluetooth/sco.c
+index cf53d483dd071c2486fc13f7ef9482154c9a989c..c4cdd9681812c651c8c22cd3691f1300946e8e5e 100755
+--- a/net/bluetooth/sco.c
++++ b/net/bluetooth/sco.c
+@@ -395,9 +395,13 @@ static struct sock *sco_get_sock_listen(bdaddr_t *src)
+ 			sk1 = sk;
+ 	}
+ 
++	sk = sk ? sk : sk1;
++	if (sk)
++		sock_hold(sk);
++
+ 	read_unlock(&sco_sk_list.lock);
+ 
+-	return sk ? sk : sk1;
++	return sk;
+ }
+ 
+ static void sco_sock_destruct(struct sock *sk)
+@@ -435,11 +439,13 @@ static void sco_sock_kill(struct sock *sk)
+ 	BT_DBG("sk %p state %d", sk, sk->sk_state);
+ 
+ 	/* Sock is dead, so set conn->sk to NULL to avoid possible UAF */
++	lock_sock(sk);
+ 	if (sco_pi(sk)->conn) {
+ 		sco_conn_lock(sco_pi(sk)->conn);
+ 		sco_pi(sk)->conn->sk = NULL;
+ 		sco_conn_unlock(sco_pi(sk)->conn);
+ 	}
++	release_sock(sk);
+ 
+ 	/* Kill poor orphan */
+ 	bt_sock_unlink(&sco_sk_list, sk);
+@@ -1289,40 +1295,52 @@ static int sco_sock_release(struct socket *sock)
+ 
+ static void sco_conn_ready(struct sco_conn *conn)
+ {
+-	struct sock *parent;
+-	struct sock *sk = conn->sk;
++	struct sock *parent, *sk;
++
++	sco_conn_lock(conn);
++	sk = sco_sock_hold(conn);
++	sco_conn_unlock(conn);
+ 
+ 	BT_DBG("conn %p", conn);
+ 
+ 	if (sk) {
+ 		lock_sock(sk);
+-		sco_sock_clear_timer(sk);
+-		sk->sk_state = BT_CONNECTED;
+-		sk->sk_state_change(sk);
++
++		/* conn->sk may have become NULL if racing with sk close, but
++		 * due to held hdev->lock, it can't become different sk.
++		 */
++		if (conn->sk) {
++			sco_sock_clear_timer(sk);
++			sk->sk_state = BT_CONNECTED;
++			sk->sk_state_change(sk);
++		}
++
+ 		release_sock(sk);
++		sock_put(sk);
+ 	} else {
+-		sco_conn_lock(conn);
+-
+-		if (!conn->hcon) {
+-			sco_conn_unlock(conn);
++		if (!conn->hcon)
+ 			return;
+-		}
++
++		lockdep_assert_held(&conn->hcon->hdev->lock);
+ 
+ 		parent = sco_get_sock_listen(&conn->hcon->src);
+-		if (!parent) {
+-			sco_conn_unlock(conn);
++		if (!parent)
+ 			return;
+-		}
++
+ 
+ 		lock_sock(parent);
+ 
++		sco_conn_lock(conn);
++
++		/* hdev->lock guarantees conn->sk == NULL still here */
++
++		if (parent->sk_state != BT_LISTEN)
++			goto release;
++
+ 		sk = sco_sock_alloc(sock_net(parent), NULL,
+ 				    BTPROTO_SCO, GFP_ATOMIC, 0);
+-		if (!sk) {
+-			release_sock(parent);
+-			sco_conn_unlock(conn);
+-			return;
+-		}
++		if (!sk)
++			goto release;
+ 
+ 		sco_sock_init(sk, parent);
+ 
+@@ -1340,9 +1358,10 @@ static void sco_conn_ready(struct sco_conn *conn)
+ 		/* Wake up parent */
+ 		parent->sk_data_ready(parent);
+ 
+-		release_sock(parent);
+-
++release:
+ 		sco_conn_unlock(conn);
++		release_sock(parent);
++		sock_put(parent);
+ 	}
+ }
+ 
+diff --git a/scripts/sec_env.mk b/scripts/sec_env.mk
+index a1018168a8a4ab07ce52ce20dd41149ac4dc7cb8..df10d0c5c8c05112061b71fe76b10e6ac8cda224 100755
+--- a/scripts/sec_env.mk
++++ b/scripts/sec_env.mk
+@@ -5,9 +5,9 @@ LOCALVERSION:=-34343818
+ PROJECT_REGION:=eur_openx
+ SEC_BUILD_CONF_MODEL_SIGNING_NAME:=SM-S928B_EUR_XX_QKEY2
+ TARGET_BUILD_VARIANT:=user
+-BUILD_NUMBER:=S928BXXU6EZIF
++BUILD_NUMBER:=S928BXXS6EZK1
+ SEC_BUILD_OPTION_CARRIER_ID:=
+-SEC_QUICKBUILD_ID:=116948308
++SEC_QUICKBUILD_ID:=117881716
+ SEC_BUILD_OPTION_KNOX_CSB:=true
+ CL_SYNC:=34343818
+ SEC_FACTORY_BUILD:=false
+diff --git a/tools/lib/bpf/libbpf.c b/tools/lib/bpf/libbpf.c
+index 7bd6aff6e260ee08c6329b74fb97f2a937389b72..33b214a913385256e4ea816c54088c5d3755178a 100755
+--- a/tools/lib/bpf/libbpf.c
++++ b/tools/lib/bpf/libbpf.c
+@@ -10748,7 +10748,7 @@ static int resolve_full_path(const char *file, char *result, size_t result_sz)
+ 		if (!search_paths[i])
+ 			continue;
+ 		for (s = search_paths[i]; s != NULL; s = strchr(s, ':')) {
+-			char *next_path;
++			const char *next_path;
+ 			int seg_len;
+ 
+ 			if (s[0] == ':')
