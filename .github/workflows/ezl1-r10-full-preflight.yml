@@ -140,7 +140,7 @@ jobs:
           printf '%s\n' "$rc" > "$report/nova-old-adapter-exit.txt"
           git -C "$work/nova" ls-tree HEAD kernel/extension/kpm | tee "$report/nova-kpm-tree.txt"
           git -C "$work/nova" submodule status > "$report/nova-submodules.txt" || true
-      - name: Compile affected kernel objects with SUSFS and Samsung KDP active (diagnostic, not a release)
+      - name: Compile affected kernel and exact upstream KPM objects (diagnostic, not a release)
         shell: bash
         run: |
           set -euo pipefail
@@ -151,6 +151,11 @@ jobs:
           install -m 0644 "$profile/ksu_boot_rc.h" "$common/include/linux/ksu_boot_rc.h"
           install -m 0644 "$profile/samsung-ezl1-gki-certificates.pem" "$common/certs/samsung-ezl1-gki-certificates.pem"
           cp -a "$profile/nova" "$work/nova-probe"
+          # Restore only the immutable upstream KPM source tree missing in R9.
+          test -f "$work/nova/kernel/extension/kpm/kpm.c"
+          test ! -e "$work/nova-probe/kernel/extension/kpm"
+          cp -a "$work/nova/kernel/extension/kpm" "$work/nova-probe/kernel/extension/"
+          git -C "$work/nova" ls-tree -r HEAD kernel/extension/kpm > "$report/kpm-source-tree.txt"
           ln -s ../../uapi "$work/nova-probe/kernel/include/uapi"
           ln -s ../../nova-probe/kernel "$common/drivers/kernelsu"
           # The old native adapter cannot be applied blindly to 35204. For this
@@ -172,13 +177,13 @@ jobs:
           mkdir -p "$work/build"
           cp "$profile/kernel.config" "$work/build/.config"
           cp "$profile/abi_symbollist.raw" "$work/build/abi_symbollist.raw"
-          for opt in KSU_SUSFS KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP; do
+          for opt in KPM KSU_SUSFS KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP; do
             "$common/scripts/config" --file "$work/build/.config" --enable "$opt"
           done
           args=(-C "$common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE")
           make "${args[@]}" olddefconfig 2>&1 | tee "$report/probe-config.log"
           cp "$work/build/.config" "$report/probe.config"
-          for opt in KSU KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_OPEN_REDIRECT KDP KDP_NS KDP_CRED RKP ARM64_PTR_AUTH ARM64_PTR_AUTH_KERNEL MODVERSIONS SECURITY_SELINUX SECURITY_DEFEX; do
+          for opt in KSU KPM KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_OPEN_REDIRECT KDP KDP_NS KDP_CRED RKP ARM64_PTR_AUTH ARM64_PTR_AUTH_KERNEL MODVERSIONS SECURITY_SELINUX SECURITY_DEFEX; do
             grep -Fx "CONFIG_$opt=y" "$work/build/.config"
           done
           rc=0
@@ -188,7 +193,12 @@ jobs:
           rc=0
           make "${args[@]}" -k -j"$(nproc)" fs/exec.o fs/namei.o fs/namespace.o fs/proc/base.o fs/read_write.o fs/susfs.o 2>&1 | tee "$report/probe-compile.log" || rc=$?
           printf '%s\n' "$rc" > "$report/probe-compile-exit.txt"
-          exit "$rc"
+          # Compile the actual Nova driver as well, including KPM. Preserve
+          # both independent exit codes for the next native-runtime port.
+          krc=0
+          make "${args[@]}" -k -j"$(nproc)" drivers/kernelsu/ 2>&1 | tee "$report/probe-nova-kpm-compile.log" || krc=$?
+          printf '%s\n' "$krc" > "$report/probe-nova-kpm-exit.txt"
+          test "$rc" = 0 && test "$krc" = 0
       - name: Fail closed while source or full feature parity is unproven
         if: always()
         shell: bash
@@ -204,6 +214,7 @@ jobs:
           d["reviewed_patch_apply_check"] = (r/"resolved-apply-exit.txt").is_file()
           d["affected_object_compile_checked"] = (r/"probe-compile-exit.txt").is_file()
           d["affected_object_compile_passed"] = (r/"probe-compile-exit.txt").is_file() and (r/"probe-compile-exit.txt").read_text().strip() == "0"
+          d["nova_kpm_driver_compile_passed"] = (r/"probe-nova-kpm-exit.txt").is_file() and (r/"probe-nova-kpm-exit.txt").read_text().strip() == "0"
           d["nova_previous_adapter_applies"] = (r/"nova-old-adapter-exit.txt").is_file() and (r/"nova-old-adapter-exit.txt").read_text().strip() == "0"
           d["source_fetch_checked"] = (r/"source-pins.txt").is_file()
           d["release_decision"] = "BLOCKED: native Nova runtime integration, complete feature parity, full Image compilation, KPM ABI and stock DLKM audit still required"
