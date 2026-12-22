@@ -1,5 +1,5 @@
-name: EZL1 Nova 35204 and SUSFS 2.4.0 R10 full-port preflight
-run-name: SM-S928B EZL1 R10 source and feature gates
+name: EZL1 Nova 35204 and SUSFS 2.4.0 R10 source port and compile probe
+run-name: SM-S928B EZL1 R10 Samsung source port and compiler diagnostics
 on:
   push:
     branches:
@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/ezl1-r10-full-preflight.yml'
       - 'profile/**'
+      - 'ci/r10/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +19,7 @@ jobs:
   source-preflight:
     name: Audit immutable sources and Samsung patch applicability
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       NOVA_PIN: 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
       SUSFS_PIN: a660a45bb3c41394d62a91b505e003f0ee6c59f5
@@ -52,7 +53,7 @@ jobs:
           mismatches = {k: {"expected": v, "actual": config.get(k, "absent")}
                         for k, v in expected.items() if config.get(k, "absent") != v}
           report = {
-              "stage": "source-preflight-only",
+              "stage": "source-port-and-compile-probe",
               "firmware": os.environ["TARGET_FIRMWARE"],
               "csc": os.environ["TARGET_CSC"],
               "kernel_release": os.environ["TARGET_RELEASE"],
@@ -109,6 +110,80 @@ jobs:
           git -C "$work/common" apply --check "$patch" > "$report/susfs-gki-apply-check.txt" 2>&1 || rc=$?
           cat "$report/susfs-gki-apply-check.txt"
           printf '%s\n' "$rc" > "$report/susfs-gki-apply-exit.txt"
+          python3 "$GITHUB_WORKSPACE/ci/r10/assemble-susfs.py" "$patch" "$GITHUB_WORKSPACE/ci/r10/susfs-ezl1-five.patch" "$work/susfs-port.patch"
+          sha256sum "$work/susfs-port.patch" > "$report/resolved-patch-sha256.txt"
+          git -C "$work/common" apply --check "$work/susfs-port.patch" 2>&1 | tee "$report/resolved-apply-check.txt"
+          git -C "$work/common" apply "$work/susfs-port.patch"
+          test -z "$(find "$work/common" -name '*.rej' -print -quit)"
+          grep -F 'ksu_boot_prepare_init_read(fd);' "$work/common/fs/read_write.c"
+          cp -a "$work/susfs/kernel_patches/fs/." "$work/common/fs/"
+          cp -a "$work/susfs/kernel_patches/include/linux/." "$work/common/include/linux/"
+          printf '0\n' > "$report/resolved-apply-exit.txt"
+      - name: Checkout immutable previous full-feature controller for compatibility review
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: 9ba216c256d3453b47bdff2ff62f05efa05a084b
+          path: r10-reference
+          sparse-checkout: build-center/ci/compat
+          persist-credentials: false
+      - name: Identify remaining Nova native runtime integration conflicts
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          patch="$GITHUB_WORKSPACE/r10-reference/build-center/ci/compat/nova-35004.patch"
+          test -s "$patch"
+          rc=0
+          git -C "$work/nova" apply --check "$patch" > "$report/nova-old-adapter-apply-check.txt" 2>&1 || rc=$?
+          cat "$report/nova-old-adapter-apply-check.txt"
+          printf '%s\n' "$rc" > "$report/nova-old-adapter-exit.txt"
+          git -C "$work/nova" ls-tree HEAD kernel/extension/kpm | tee "$report/nova-kpm-tree.txt"
+          git -C "$work/nova" submodule status > "$report/nova-submodules.txt" || true
+      - name: Compile affected kernel objects with SUSFS and Samsung KDP active (diagnostic, not a release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          profile="$GITHUB_WORKSPACE/profile"
+          common="$work/common"
+          install -m 0644 "$profile/ksu_boot_rc.h" "$common/include/linux/ksu_boot_rc.h"
+          install -m 0644 "$profile/samsung-ezl1-gki-certificates.pem" "$common/certs/samsung-ezl1-gki-certificates.pem"
+          cp -a "$profile/nova" "$work/nova-probe"
+          ln -s ../../uapi "$work/nova-probe/kernel/include/uapi"
+          ln -s ../../nova-probe/kernel "$common/drivers/kernelsu"
+          # The old native adapter cannot be applied blindly to 35204. For this
+          # isolated translation-unit probe only, import its SUSFS Kconfig
+          # menu (no runtime patch, no change to the R9 persistent profile).
+          python3 "$GITHUB_WORKSPACE/ci/r10/probe-config.py" \
+            "$GITHUB_WORKSPACE/r10-reference/build-center/ci/compat/nova-35004.patch" \
+            "$work/nova-probe/kernel/Kconfig"
+          fetch_tools() {
+            local url=$1 destination=$2
+            mkdir -p "$destination"
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 600 "$url" | tar -xz -C "$destination"
+          }
+          fetch_tools "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/382db94fa9597402b69e252c36bf9902cc283b82/clang-r487747c.tar.gz" "$work/clang"
+          fetch_tools "https://android.googlesource.com/kernel/prebuilts/build-tools/+archive/e905be252a53d20c52bd9e59df3ff8fdd46b9eab/linux-x86.tar.gz" "$work/kernel-tools"
+          export PATH="$work/clang/bin:$work/kernel-tools/bin:$PATH"
+          mkdir -p "$work/build"
+          cp "$profile/kernel.config" "$work/build/.config"
+          cp "$profile/abi_symbollist.raw" "$work/build/abi_symbollist.raw"
+          for opt in KSU_SUSFS KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP; do
+            "$common/scripts/config" --file "$work/build/.config" --enable "$opt"
+          done
+          args=(-C "$common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE")
+          make "${args[@]}" olddefconfig 2>&1 | tee "$report/probe-config.log"
+          cp "$work/build/.config" "$report/probe.config"
+          for opt in KSU KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_OPEN_REDIRECT KDP KDP_NS KDP_CRED RKP ARM64_PTR_AUTH ARM64_PTR_AUTH_KERNEL MODVERSIONS SECURITY_SELINUX SECURITY_DEFEX; do
+            grep -Fx "CONFIG_$opt=y" "$work/build/.config"
+          done
+          make "${args[@]}" -j"$(nproc)" prepare 2>&1 | tee "$report/probe-prepare.log"
+          rc=0
+          make "${args[@]}" -k -j"$(nproc)" fs/exec.o fs/namei.o fs/namespace.o fs/proc/base.o fs/read_write.o fs/susfs.o 2>&1 | tee "$report/probe-compile.log" || rc=$?
+          printf '%s\n' "$rc" > "$report/probe-compile-exit.txt"
+          exit "$rc"
       - name: Fail closed while source or full feature parity is unproven
         if: always()
         shell: bash
@@ -121,17 +196,21 @@ jobs:
           d=json.loads((r/"preflight.json").read_text())
           p=r/"susfs-gki-apply-exit.txt"
           d["upstream_patch_apply_check"] = int(p.read_text()) == 0 if p.is_file() else None
+          d["reviewed_patch_apply_check"] = (r/"resolved-apply-exit.txt").is_file()
+          d["affected_object_compile_checked"] = (r/"probe-compile-exit.txt").is_file()
+          d["affected_object_compile_passed"] = (r/"probe-compile-exit.txt").is_file() and (r/"probe-compile-exit.txt").read_text().strip() == "0"
+          d["nova_previous_adapter_applies"] = (r/"nova-old-adapter-exit.txt").is_file() and (r/"nova-old-adapter-exit.txt").read_text().strip() == "0"
           d["source_fetch_checked"] = (r/"source-pins.txt").is_file()
-          d["release_decision"] = "BLOCKED: new source port, compilation, KPM ABI and exact EZL1 stock DLKM audit still required"
+          d["release_decision"] = "BLOCKED: native Nova runtime integration, complete feature parity, full Image compilation, KPM ABI and stock DLKM audit still required"
           (r/"preflight.json").write_text(json.dumps(d,indent=2)+"\n")
           print(json.dumps(d,indent=2))
-          print("No kernel or AnyKernel3 archive may be released from source-preflight.")
+          print("No kernel or AnyKernel3 archive may be released from this diagnostic workflow.")
           raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: S928BXXS6EZL1-EUX-Nova35204-SUSFS240-R10-PREFLIGHT-NOT-FLASHABLE
+          name: S928BXXS6EZL1-EUX-Nova35204-SUSFS240-R10-SOURCE-AND-COMPILER-DIAGNOSTICS-NOT-FLASHABLE
           path: ${{ runner.temp }}/r10-report/
           if-no-files-found: error
           retention-days: 30
