@@ -1,0 +1,1691 @@
+diff --git a/android/abi_gki_aarch64 b/android/abi_gki_aarch64
+index 57914f291..e67414cbc 100755
+--- a/android/abi_gki_aarch64
++++ b/android/abi_gki_aarch64
+@@ -2,3 +2,5 @@
+ # commonly used symbols
+   module_layout
+   __put_task_struct
++# e3q Gunyah vendor_boot test module: dynamic RM VMID source mapping
++  gh_rm_get_vmid
+diff --git a/drivers/firmware/Makefile b/drivers/firmware/Makefile
+index 28fcddcd6..bd02fbcdb 100755
+--- a/drivers/firmware/Makefile
++++ b/drivers/firmware/Makefile
+@@ -18,7 +18,7 @@ obj-$(CONFIG_FIRMWARE_MEMMAP)	+= memmap.o
+ obj-$(CONFIG_MTK_ADSP_IPC)	+= mtk-adsp-ipc.o
+ obj-$(CONFIG_RASPBERRYPI_FIRMWARE) += raspberrypi.o
+ obj-$(CONFIG_FW_CFG_SYSFS)	+= qemu_fw_cfg.o
+-obj-$(CONFIG_QCOM_SCM)		+= qcom-scm.o
++obj-m += qcom-scm.o # e3q vendor_boot build-only provider; not packaged by AnyKernel
+ qcom-scm-objs += qcom_scm.o qcom_scm-smc.o qcom_scm-legacy.o
+ obj-$(CONFIG_SYSFB)		+= sysfb.o
+ obj-$(CONFIG_SYSFB_SIMPLEFB)	+= sysfb_simplefb.o
+diff --git a/drivers/virt/gunyah/Makefile b/drivers/virt/gunyah/Makefile
+index 63ca11e74..2a0d94ba6 100755
+--- a/drivers/virt/gunyah/Makefile
++++ b/drivers/virt/gunyah/Makefile
+@@ -1,9 +1,8 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
+ obj-$(CONFIG_GUNYAH_PLATFORM_HOOKS) += gunyah_platform_hooks.o
+-obj-$(CONFIG_GUNYAH_QCOM_PLATFORM) += gunyah_qcom.o
+-
+-gunyah-y += rsc_mgr.o rsc_mgr_rpc.o vm_mgr.o vm_mgr_mm.o
++obj-m += gunyah_qcom.o # e3q vendor_boot live-test module; not packaged by AnyKernel
++gunyah-y += rsc_mgr.o rsc_mgr_rpc.o vm_mgr.o vm_mgr_mm.o cma_compat.o
+ obj-$(CONFIG_GUNYAH) += gunyah.o
+ 
+ obj-$(CONFIG_GUNYAH_VCPU) += gunyah_vcpu.o
+diff --git a/drivers/virt/gunyah/cma_compat.c b/drivers/virt/gunyah/cma_compat.c
+new file mode 100644
+index 000000000..5ef2dcb88
+--- /dev/null
++++ b/drivers/virt/gunyah/cma_compat.c
+@@ -0,0 +1,353 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung e3q / Android 14-6.1 Gunyah bounded-extent userspace backing.
++ *
++ * Preserve the original request-size ABI and 8192 physical-run bound.
++ * Prefer large buddy chunks, but permit smaller chunks when the remaining
++ * page/extent budget allows them. This avoids rejecting a 128 MiB guest
++ * solely because 32 KiB chunks are unavailable. Normal GUP and the
++ * reference-safe buddy/contiguous teardown remain unchanged.
++ */
++#define pr_fmt(fmt) "gh_extent_compat: " fmt
++
++#include <linux/anon_inodes.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/gfp.h>
++#include <linux/highmem.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/numa.h>
++#include <linux/sched.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/vmalloc.h>
++
++#include <uapi/linux/gunyah.h>
++
++/* GH_EXTENT_ADAPTIVE_BACKING_V1: ABI bounds unchanged; order follows extent budget. */
++#define GH_EXTENT_ABI_MIN_PAGES 8UL
++#define GH_EXTENT_MAX_ORDER 6U
++#define GH_EXTENT_LIMIT 8192UL
++
++struct gh_extent_chunk {
++	struct page *base;
++	unsigned int order;
++	bool contig;
++};
++
++struct gh_extent_buffer {
++	struct page **pages;
++	struct gh_extent_chunk *chunks;
++	unsigned long nr_pages;
++	unsigned long nr_chunks;
++	unsigned long chunk_capacity;
++	unsigned long buddy_chunks;
++	unsigned long contig_chunks;
++	u64 size;
++};
++
++static void gh_extent_free_one(struct gh_extent_chunk *chunk)
++{
++	unsigned long nr_pages;
++	unsigned long i;
++
++	if (!chunk || !chunk->base)
++		return;
++
++	nr_pages = 1UL << chunk->order;
++	if (chunk->contig) {
++		for (i = 0; i < nr_pages; i++)
++			__free_page(nth_page(chunk->base, i));
++	} else {
++		__free_pages(chunk->base, chunk->order);
++	}
++
++	chunk->base = NULL;
++}
++
++static void gh_extent_free_chunks(struct gh_extent_buffer *buf)
++{
++	unsigned long i;
++
++	if (!buf)
++		return;
++
++	for (i = 0; i < buf->nr_chunks; i++)
++		gh_extent_free_one(&buf->chunks[i]);
++	buf->nr_chunks = 0;
++}
++
++static void gh_extent_destroy(struct gh_extent_buffer *buf)
++{
++	if (!buf)
++		return;
++	gh_extent_free_chunks(buf);
++	kvfree(buf->chunks);
++	kvfree(buf->pages);
++	kfree(buf);
++}
++
++/* The caller rejects zero slots before this calculation. */
++static unsigned int gh_extent_required_order(unsigned long remaining,
++                                             unsigned long slots)
++{
++	unsigned long pages_per_slot = DIV_ROUND_UP(remaining, slots);
++	unsigned int order = 0;
++
++	while ((1UL << order) < pages_per_slot && order < GH_EXTENT_MAX_ORDER)
++		order++;
++	return order;
++}
++
++static struct page *gh_extent_alloc_buddy(unsigned long remaining,
++					 unsigned int min_order,
++					 unsigned int *order)
++{
++	const gfp_t gfp = GFP_HIGHUSER_MOVABLE | __GFP_ZERO | __GFP_COMP |
++			  __GFP_NOWARN | __GFP_RETRY_MAYFAIL;
++	unsigned int try_order = GH_EXTENT_MAX_ORDER;
++	struct page *base;
++
++	while ((1UL << try_order) > remaining && try_order > min_order)
++		try_order--;
++
++	for (;;) {
++		base = alloc_pages(gfp, try_order);
++		if (base) {
++			*order = try_order;
++			return base;
++		}
++		if (try_order == min_order)
++			return NULL;
++		try_order--;
++	}
++}
++
++static struct page *gh_extent_alloc_contig(unsigned long remaining,
++					  unsigned int min_order,
++					  unsigned int *order)
++{
++#ifdef CONFIG_CONTIG_ALLOC
++	/* alloc_contig_pages() must receive a non-__GFP_COMP mask. */
++	const gfp_t gfp = GFP_HIGHUSER_MOVABLE | __GFP_NOWARN |
++			  __GFP_RETRY_MAYFAIL;
++	unsigned int try_order = GH_EXTENT_MAX_ORDER;
++	struct page *base;
++	unsigned long i;
++
++	while ((1UL << try_order) > remaining && try_order > min_order)
++		try_order--;
++
++	for (;;) {
++		base = alloc_contig_pages(1UL << try_order, gfp, NUMA_NO_NODE, NULL);
++		if (base) {
++			/* alloc_contig_pages() does not promise zero-filled target pages. */
++			for (i = 0; i < (1UL << try_order); i++)
++				clear_highpage(nth_page(base, i));
++			*order = try_order;
++			return base;
++		}
++		if (try_order == min_order)
++			return NULL;
++		try_order--;
++	}
++#else
++	return NULL;
++#endif
++}
++
++static int gh_extent_allocate(struct gh_extent_buffer *buf)
++{
++	unsigned long page_index = 0;
++	unsigned long remaining = buf->nr_pages;
++	bool logged_contig_fallback = false;
++
++	while (remaining) {
++		struct page *base;
++		unsigned long chunk_pages;
++		unsigned long i;
++		unsigned long slots;
++		unsigned int min_order, order;
++		bool contig = false;
++
++		if (buf->nr_chunks >= buf->chunk_capacity ||
++		    buf->nr_chunks >= GH_EXTENT_LIMIT)
++			return -E2BIG;
++		slots = buf->chunk_capacity - buf->nr_chunks;
++		if (DIV_ROUND_UP(remaining, slots) > (1UL << GH_EXTENT_MAX_ORDER))
++			return -E2BIG;
++		min_order = gh_extent_required_order(remaining, slots);
++		if ((1UL << min_order) > remaining)
++			return -E2BIG;
++		order = min_order;
++
++		base = gh_extent_alloc_buddy(remaining, min_order, &order);
++		if (!base) {
++			if (!logged_contig_fallback) {
++				pr_info("buddy exhausted; enabling alloc_contig_pages fallback remaining_pages=%lu chunks=%lu\n",
++					remaining, buf->nr_chunks);
++				logged_contig_fallback = true;
++			}
++			base = gh_extent_alloc_contig(remaining, min_order, &order);
++			contig = base != NULL;
++		}
++
++		if (!base) {
++			pr_err("allocation failed remaining_pages=%lu chunks=%lu buddy=%lu contig=%lu min_order=%u\n",
++			       remaining, buf->nr_chunks, buf->buddy_chunks,
++			       buf->contig_chunks, min_order);
++			return -ENOMEM;
++		}
++
++		if (buf->nr_chunks >= buf->chunk_capacity ||
++		    buf->nr_chunks >= GH_EXTENT_LIMIT) {
++			struct gh_extent_chunk temporary = {
++				.base = base,
++				.order = order,
++				.contig = contig,
++			};
++			gh_extent_free_one(&temporary);
++			pr_err("extent limit exceeded chunks=%lu capacity=%lu limit=%lu\n",
++			       buf->nr_chunks, buf->chunk_capacity, GH_EXTENT_LIMIT);
++			return -E2BIG;
++		}
++
++		chunk_pages = 1UL << order;
++		buf->chunks[buf->nr_chunks].base = base;
++		buf->chunks[buf->nr_chunks].order = order;
++		buf->chunks[buf->nr_chunks].contig = contig;
++		buf->nr_chunks++;
++		if (contig)
++			buf->contig_chunks++;
++		else
++			buf->buddy_chunks++;
++
++		for (i = 0; i < chunk_pages; i++)
++			buf->pages[page_index + i] = nth_page(base, i);
++
++		page_index += chunk_pages;
++		remaining -= chunk_pages;
++		cond_resched();
++	}
++
++	if (page_index != buf->nr_pages)
++		return -EFAULT;
++
++	pr_info("allocated adaptive bounded backing pages=%lu chunks=%lu buddy=%lu contig=%lu max_extents=%lu max_order=%u\n",
++		buf->nr_pages, buf->nr_chunks, buf->buddy_chunks,
++		buf->contig_chunks, GH_EXTENT_LIMIT,
++		GH_EXTENT_MAX_ORDER);
++	return 0;
++}
++
++static int gh_extent_release(struct inode *inode, struct file *file)
++{
++	struct gh_extent_buffer *buf = file->private_data;
++
++	if (buf)
++		pr_info("released bounded backing pages=%lu chunks=%lu buddy=%lu contig=%lu bytes=%llu\n",
++			buf->nr_pages, buf->nr_chunks, buf->buddy_chunks,
++			buf->contig_chunks, (unsigned long long)buf->size);
++	gh_extent_destroy(buf);
++	return 0;
++}
++
++static int gh_extent_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct gh_extent_buffer *buf = file->private_data;
++	unsigned long len = vma->vm_end - vma->vm_start;
++	unsigned long nr_pages = PAGE_ALIGN(len) >> PAGE_SHIFT;
++	int ret;
++
++	if (!buf || !buf->pages)
++		return -EINVAL;
++	if (vma->vm_pgoff != 0)
++		return -EINVAL;
++	if (!len || len > buf->size || nr_pages > buf->nr_pages)
++		return -EINVAL;
++
++	file_accessed(file);
++	ret = vm_map_pages_zero(vma, buf->pages, nr_pages);
++	if (ret)
++		pr_err("mmap failed pages=%lu chunks=%lu ret=%d\n",
++		       nr_pages, buf->nr_chunks, ret);
++	else
++		pr_info("mapped bounded backing pages=%lu chunks=%lu buddy=%lu contig=%lu bytes=%lu\n",
++			nr_pages, buf->nr_chunks, buf->buddy_chunks,
++			buf->contig_chunks, len);
++	return ret;
++}
++
++static const struct file_operations gh_extent_fops = {
++	.owner = THIS_MODULE,
++	.llseek = no_llseek,
++	.mmap = gh_extent_mmap,
++	.release = gh_extent_release,
++};
++
++long gh_cma_compat_create_mem_fd(unsigned long arg)
++{
++	struct gh_extent_buffer *buf;
++	struct file *file;
++	u64 size;
++	unsigned long nr_pages;
++	int ret;
++	int fd;
++
++	if (copy_from_user(&size, (void __user *)arg, sizeof(size)))
++		return -EFAULT;
++	if (!size || !PAGE_ALIGNED(size) || size > SZ_512M)
++		return -EINVAL;
++
++	nr_pages = (unsigned long)(size >> PAGE_SHIFT);
++	if (!nr_pages || (nr_pages % GH_EXTENT_ABI_MIN_PAGES) != 0)
++		return -EINVAL;
++	if (DIV_ROUND_UP(nr_pages, GH_EXTENT_ABI_MIN_PAGES) > GH_EXTENT_LIMIT)
++		return -E2BIG;
++
++	buf = kzalloc(sizeof(*buf), GFP_KERNEL_ACCOUNT);
++	if (!buf)
++		return -ENOMEM;
++
++	buf->size = size;
++	buf->nr_pages = nr_pages;
++	buf->chunk_capacity = min(nr_pages, GH_EXTENT_LIMIT);
++	buf->pages = kvmalloc_array(nr_pages, sizeof(*buf->pages), GFP_KERNEL_ACCOUNT);
++	buf->chunks = kvcalloc(buf->chunk_capacity, sizeof(*buf->chunks),
++			       GFP_KERNEL_ACCOUNT);
++	if (!buf->pages || !buf->chunks) {
++		ret = -ENOMEM;
++		goto err_destroy;
++	}
++
++	ret = gh_extent_allocate(buf);
++	if (ret)
++		goto err_destroy;
++
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0) {
++		ret = fd;
++		goto err_destroy;
++	}
++
++	file = anon_inode_getfile("[gunyah-bounded-extents]", &gh_extent_fops,
++				  buf, O_RDWR);
++	if (IS_ERR(file)) {
++		ret = PTR_ERR(file);
++		put_unused_fd(fd);
++		goto err_destroy;
++	}
++
++	fd_install(fd, file);
++	pr_info("allocated fd=%d pages=%lu chunks=%lu buddy=%lu contig=%lu bytes=%llu\n",
++		fd, nr_pages, buf->nr_chunks, buf->buddy_chunks,
++		buf->contig_chunks, (unsigned long long)size);
++	return fd;
++
++err_destroy:
++	gh_extent_destroy(buf);
++	return ret;
++}
+diff --git a/drivers/virt/gunyah/e3q-reclaim-source-hashes.json b/drivers/virt/gunyah/e3q-reclaim-source-hashes.json
+new file mode 100644
+index 000000000..1a41e808e
+--- /dev/null
++++ b/drivers/virt/gunyah/e3q-reclaim-source-hashes.json
+@@ -0,0 +1,9 @@
++{
++  "e3q_mem_reclaim.h": "28ba93facc7a294ba816052d2d552a8672c5cdcdb6f7d0543462c059b9c7b5ea",
++  "gunyah_platform_hooks.c": "5a6ed76bcb9a5f14a016afe353ce792b8b70717cba1abc37b4e887026e8922fd",
++  "gunyah_qcom.c": "a285ef42144fea3cffadce74ca771fcf7777482a747b7e89afcac5fa1d57426d",
++  "rsc_mgr_rpc.c": "9dba60c74549eb85afc919abbb1aaa84b07ebc73eee4a3c0bce2c5318fac929f",
++  "vm_mgr.c": "c42ed0bb49a6267df3743efebe972cceba0595ab057801aa0153cca6901478e6",
++  "vm_mgr.h": "544c530f8cf623decb9d227bbb3e7432d8f68d29404d1c5c0ad759dede21f659",
++  "vm_mgr_mm.c": "0c1cddbe613960968095436790be805cbf1c108078e27c7f89ca4cf40a779fe4"
++}
+diff --git a/drivers/virt/gunyah/e3q_mem_reclaim.h b/drivers/virt/gunyah/e3q_mem_reclaim.h
+new file mode 100644
+index 000000000..339753af6
+--- /dev/null
++++ b/drivers/virt/gunyah/e3q_mem_reclaim.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* E3Q reclaim contract v1: existing reserved storage, no public ABI resize. */
++#ifndef E3Q_MEM_RECLAIM_H
++#define E3Q_MEM_RECLAIM_H
++
++#define E3Q_RECLAIM_COOKIE 0x4533515245434c31ULL
++#define E3Q_HOST_OWNED 0
++#define E3Q_PLATFORM_OWNED 1
++#define E3Q_RM_OWNED 2
++#define E3Q_QUARANTINED 3
++
++/* Private contract between this kernel and the matching gunyah_qcom module.
++ * Platform ops reserved1 advertises the contract BEFORE any ownership changes.
++ * Parcel reserved1..5 have these meanings; reserved6..8 remain untouched.
++ * No field is renamed/added in the exported struct, preserving genksyms CRCs.
++ */
++#define E3Q_STATE(p) ((p)->android_backport_reserved1)
++#define E3Q_OWNER(p) ((p)->android_backport_reserved2)
++#define E3Q_ASSIGNED(p) ((p)->android_backport_reserved3)
++#define E3Q_MODULE(p) ((p)->android_backport_reserved4)
++#define E3Q_POISON(p) ((p)->android_backport_reserved5)
++
++/* Core-private symbol; the QCOM module never calls or imports it. */
++void gh_vm_mem_block_new(void);
++
++#endif
+diff --git a/drivers/virt/gunyah/gunyah_irqfd.c b/drivers/virt/gunyah/gunyah_irqfd.c
+index 3e954ebd2..46b3f8bbd 100755
+--- a/drivers/virt/gunyah/gunyah_irqfd.c
++++ b/drivers/virt/gunyah/gunyah_irqfd.c
+@@ -9,15 +9,26 @@
+ #include <linux/gunyah.h>
+ #include <linux/gunyah_vm_mgr.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/poll.h>
+ #include <linux/printk.h>
+ 
+ #include <uapi/linux/gunyah.h>
+ 
+-struct gh_irqfd {
++struct gh_irqfd_group {
++	struct list_head list;
++	struct list_head irqfds;
++	struct gh_vm *ghvm;
+ 	struct gh_resource *ghrsc;
+ 	struct gh_vm_resource_ticket ticket;
++	bool level;
++	bool mixed;
++};
++
++struct gh_irqfd {
+ 	struct gh_vm_function_instance *f;
++	struct gh_irqfd_group *group;
++	struct list_head group_list;
+ 
+ 	bool level;
+ 
+@@ -26,18 +37,34 @@ struct gh_irqfd {
+ 	poll_table pt;
+ };
+ 
++static LIST_HEAD(gh_irqfd_groups);
++static DEFINE_MUTEX(gh_irqfd_groups_lock);
++
++static struct gh_irqfd_group *gh_irqfd_find_group(struct gh_vm *ghvm, u32 label)
++{
++	struct gh_irqfd_group *group;
++
++	list_for_each_entry(group, &gh_irqfd_groups, list) {
++		if (group->ghvm == ghvm && group->ticket.label == label)
++			return group;
++	}
++
++	return NULL;
++}
++
+ static int irqfd_wakeup(wait_queue_entry_t *wait, unsigned int mode, int sync, void *key)
+ {
+ 	struct gh_irqfd *irqfd = container_of(wait, struct gh_irqfd, wait);
++	struct gh_resource *ghrsc = READ_ONCE(irqfd->group->ghrsc);
+ 	__poll_t flags = key_to_poll(key);
+ 	int ret = 0;
+ 
+ 	if (flags & EPOLLIN) {
+-		if (irqfd->ghrsc) {
+-			ret = gh_hypercall_bell_send(irqfd->ghrsc->capid, 1, NULL);
++		if (ghrsc) {
++			ret = gh_hypercall_bell_send(ghrsc->capid, 1, NULL);
+ 			if (ret)
+ 				pr_err_ratelimited("Failed to inject interrupt %d: %d\n",
+-						irqfd->ticket.label, ret);
++						irqfd->group->ticket.label, ret);
+ 		} else
+ 			pr_err_ratelimited("Premature injection of interrupt\n");
+ 	}
+@@ -54,28 +81,32 @@ static void irqfd_ptable_queue_proc(struct file *file, wait_queue_head_t *wqh, p
+ 
+ static bool gh_irqfd_populate(struct gh_vm_resource_ticket *ticket, struct gh_resource *ghrsc)
+ {
+-	struct gh_irqfd *irqfd = container_of(ticket, struct gh_irqfd, ticket);
++	struct gh_irqfd_group *group = container_of(ticket, struct gh_irqfd_group, ticket);
+ 	int ret;
+ 
+-	if (irqfd->ghrsc) {
++	if (READ_ONCE(group->ghrsc)) {
+ 		pr_warn("irqfd%d already got a Gunyah resource. Check if multiple resources with same label were configured.\n",
+-			irqfd->ticket.label);
++			group->ticket.label);
+ 		return false;
+ 	}
+ 
+-	irqfd->ghrsc = ghrsc;
+-	if (irqfd->level) {
+-		/* Configure the bell to trigger when bit 0 is asserted (see
+-		 * irq_wakeup) and for bell to automatically clear bit 0 once
+-		 * received by the VM (ack_mask).  need to make sure bit 0 is cleared right away,
+-		 * otherwise the line will never be deasserted. Emulating edge
+-		 * trigger interrupt does not need to set either mask
+-		 * because irq is listed only once per gh_hypercall_bell_send
++	WRITE_ONCE(group->ghrsc, ghrsc);
++	pr_info("GH_DIAG irqfd populate label=%u capid=%llu level=%u mixed=%u\n",
++		group->ticket.label, (unsigned long long)ghrsc->capid,
++		(unsigned int)group->level, (unsigned int)group->mixed);
++	if (group->level) {
++		/* Configure the shared bell as level triggered only when every
++		 * source registered for this label uses level semantics.
++		 *
++		 * A shared edge/level label must retain the default edge-compatible
++		 * bell behaviour.  Enabling the automatic acknowledgement mask for
++		 * such a mixed label can wedge affected Gunyah implementations while
++		 * the VM resources are being populated.
+ 		 */
+-		ret = gh_hypercall_bell_set_mask(irqfd->ghrsc->capid, 1, 1);
++		ret = gh_hypercall_bell_set_mask(ghrsc->capid, 1, 1);
+ 		if (ret)
+ 			pr_warn("irq %d couldn't be set as level triggered. Might cause IRQ storm if asserted\n",
+-				irqfd->ticket.label);
++				group->ticket.label);
+ 	}
+ 
+ 	return true;
+@@ -83,15 +114,18 @@ static bool gh_irqfd_populate(struct gh_vm_resource_ticket *ticket, struct gh_re
+ 
+ static void gh_irqfd_unpopulate(struct gh_vm_resource_ticket *ticket, struct gh_resource *ghrsc)
+ {
+-	struct gh_irqfd *irqfd = container_of(ticket, struct gh_irqfd, ticket);
+-	u64 cnt;
++	struct gh_irqfd_group *group = container_of(ticket, struct gh_irqfd_group, ticket);
+ 
+-	eventfd_ctx_remove_wait_queue(irqfd->ctx, &irqfd->wait, &cnt);
++	if (WARN_ON(READ_ONCE(group->ghrsc) != ghrsc))
++		return;
++
++	WRITE_ONCE(group->ghrsc, NULL);
+ }
+ 
+ static long gh_irqfd_bind(struct gh_vm_function_instance *f)
+ {
+ 	struct gh_fn_irqfd_arg *args = f->argp;
++	struct gh_irqfd_group *group;
+ 	struct gh_irqfd *irqfd;
+ 	__poll_t events;
+ 	struct fd fd;
+@@ -123,21 +157,55 @@ static long gh_irqfd_bind(struct gh_vm_function_instance *f)
+ 		goto err_fdput;
+ 	}
+ 
+-	if (args->flags & GH_IRQFD_FLAGS_LEVEL)
+-		irqfd->level = true;
+-
++	irqfd->level = args->flags & GH_IRQFD_FLAGS_LEVEL;
+ 	init_waitqueue_func_entry(&irqfd->wait, irqfd_wakeup);
+ 	init_poll_funcptr(&irqfd->pt, irqfd_ptable_queue_proc);
+ 
+-	irqfd->ticket.resource_type = GH_RESOURCE_TYPE_BELL_TX;
+-	irqfd->ticket.label = args->label;
+-	irqfd->ticket.owner = THIS_MODULE;
+-	irqfd->ticket.populate = gh_irqfd_populate;
+-	irqfd->ticket.unpopulate = gh_irqfd_unpopulate;
++	mutex_lock(&gh_irqfd_groups_lock);
++	group = gh_irqfd_find_group(f->ghvm, args->label);
++	if (!group) {
++		group = kzalloc(sizeof(*group), GFP_KERNEL);
++		if (!group) {
++			r = -ENOMEM;
++			goto err_unlock;
++		}
++
++		INIT_LIST_HEAD(&group->irqfds);
++		group->ghvm = f->ghvm;
++		group->level = irqfd->level;
++		group->ticket.resource_type = GH_RESOURCE_TYPE_BELL_TX;
++		group->ticket.label = args->label;
++		group->ticket.owner = THIS_MODULE;
++		group->ticket.populate = gh_irqfd_populate;
++		group->ticket.unpopulate = gh_irqfd_unpopulate;
++
++		r = gh_vm_add_resource_ticket(f->ghvm, &group->ticket);
++		if (r) {
++			kfree(group);
++			goto err_unlock;
++		}
++		list_add(&group->list, &gh_irqfd_groups);
++	} else if (!group->mixed && irqfd->level != group->level) {
++		/* crosvm can share one guest IRQ between edge and level sources.
++		 * Decide the common bell mode before resource population.  Changing
++		 * the acknowledgement mask after assignment would be unsafe.
++		 */
++		if (READ_ONCE(group->ghrsc)) {
++			pr_warn("Gunyah irqfd label %u cannot mix edge and level sources after resource assignment\n",
++				args->label);
++			r = -EBUSY;
++			goto err_unlock;
++		}
++
++		group->mixed = true;
++		group->level = false;
++		pr_warn("Gunyah irqfd label %u is shared by edge and level sources; using edge-compatible semantics\n",
++			args->label);
++	}
+ 
+-	r = gh_vm_add_resource_ticket(f->ghvm, &irqfd->ticket);
+-	if (r)
+-		goto err_ctx;
++	irqfd->group = group;
++	list_add(&irqfd->group_list, &group->irqfds);
++	mutex_unlock(&gh_irqfd_groups_lock);
+ 
+ 	events = vfs_poll(fd.file, &irqfd->pt);
+ 	if (events & EPOLLIN)
+@@ -145,7 +213,9 @@ static long gh_irqfd_bind(struct gh_vm_function_instance *f)
+ 	fdput(fd);
+ 
+ 	return 0;
+-err_ctx:
++
++err_unlock:
++	mutex_unlock(&gh_irqfd_groups_lock);
+ 	eventfd_ctx_put(irqfd->ctx);
+ err_fdput:
+ 	fdput(fd);
+@@ -156,8 +226,23 @@ err_fdput:
+ static void gh_irqfd_unbind(struct gh_vm_function_instance *f)
+ {
+ 	struct gh_irqfd *irqfd = f->data;
++	struct gh_irqfd_group *group = irqfd->group;
++	bool free_group = false;
++	u64 cnt;
++
++	eventfd_ctx_remove_wait_queue(irqfd->ctx, &irqfd->wait, &cnt);
++
++	mutex_lock(&gh_irqfd_groups_lock);
++	list_del(&irqfd->group_list);
++	if (list_empty(&group->irqfds)) {
++		list_del(&group->list);
++		gh_vm_remove_resource_ticket(group->ghvm, &group->ticket);
++		free_group = true;
++	}
++	mutex_unlock(&gh_irqfd_groups_lock);
+ 
+-	gh_vm_remove_resource_ticket(irqfd->f->ghvm, &irqfd->ticket);
++	if (free_group)
++		kfree(group);
+ 	eventfd_ctx_put(irqfd->ctx);
+ 	kfree(irqfd);
+ }
+diff --git a/drivers/virt/gunyah/gunyah_platform_hooks.c b/drivers/virt/gunyah/gunyah_platform_hooks.c
+index 905515b45..35d0e9f85 100755
+--- a/drivers/virt/gunyah/gunyah_platform_hooks.c
++++ b/drivers/virt/gunyah/gunyah_platform_hooks.c
+@@ -1,3 +1,5 @@
++/* E3Q_RECLAIM_V1_APPLIED */
++#include "e3q_mem_reclaim.h"
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+@@ -14,11 +16,45 @@ static DECLARE_RWSEM(rm_platform_ops_lock);
+ 
+ int gh_rm_platform_pre_mem_share(struct gh_rm *rm, struct gh_rm_mem_parcel *mem_parcel)
+ {
+-	int ret = 0;
++	struct module *owner;
++	int ret = -EOPNOTSUPP;
+ 
+ 	down_read(&rm_platform_ops_lock);
+-	if (rm_platform_ops && rm_platform_ops->pre_mem_share)
+-		ret = rm_platform_ops->pre_mem_share(rm, mem_parcel);
++	/* Stock/old modules have no contract cookie. Refuse BEFORE any SCM call;
++	 * a CRC-compatible module is not necessarily behavior-compatible.
++	 */
++	if (!rm_platform_ops ||
++	    rm_platform_ops->android_backport_reserved1 != E3Q_RECLAIM_COOKIE ||
++	    !rm_platform_ops->pre_mem_share || !rm_platform_ops->post_mem_reclaim)
++		goto out;
++	if (E3Q_STATE(mem_parcel) != E3Q_HOST_OWNED || E3Q_MODULE(mem_parcel) ||
++	    E3Q_ASSIGNED(mem_parcel) || E3Q_POISON(mem_parcel)) {
++		ret = -EUCLEAN;
++		goto out;
++	}
++	/* The ops lock serializes unregister. __module_address requires RCU or
++	 * preemption protection; keep a module reference for the entire parcel.
++	 */
++	preempt_disable();
++	owner = __module_address((unsigned long)rm_platform_ops);
++	ret = owner && !try_module_get(owner) ? -ENODEV : 0;
++	preempt_enable();
++	if (ret)
++		goto out;
++	E3Q_MODULE(mem_parcel) = (unsigned long)owner;
++	E3Q_STATE(mem_parcel) = E3Q_PLATFORM_OWNED;
++	ret = rm_platform_ops->pre_mem_share(rm, mem_parcel);
++	if (E3Q_POISON(mem_parcel)) {
++		gh_vm_mem_block_new();
++		E3Q_STATE(mem_parcel) = E3Q_QUARANTINED;
++		if (!ret)
++			ret = -EUCLEAN;
++	} else if (ret && !E3Q_ASSIGNED(mem_parcel)) {
++		E3Q_STATE(mem_parcel) = E3Q_HOST_OWNED;
++		E3Q_MODULE(mem_parcel) = 0;
++		module_put(owner);
++	}
++out:
+ 	up_read(&rm_platform_ops_lock);
+ 	return ret;
+ }
+@@ -26,11 +62,31 @@ EXPORT_SYMBOL_GPL(gh_rm_platform_pre_mem_share);
+ 
+ int gh_rm_platform_post_mem_reclaim(struct gh_rm *rm, struct gh_rm_mem_parcel *mem_parcel)
+ {
+-	int ret = 0;
++	struct module *owner;
++	int ret = -EUCLEAN;
+ 
+ 	down_read(&rm_platform_ops_lock);
+-	if (rm_platform_ops && rm_platform_ops->post_mem_reclaim)
+-		ret = rm_platform_ops->post_mem_reclaim(rm, mem_parcel);
++	if (E3Q_POISON(mem_parcel) || E3Q_STATE(mem_parcel) != E3Q_PLATFORM_OWNED)
++		goto out;
++	if (!rm_platform_ops ||
++	    rm_platform_ops->android_backport_reserved1 != E3Q_RECLAIM_COOKIE ||
++	    !rm_platform_ops->post_mem_reclaim)
++		goto out;
++	ret = rm_platform_ops->post_mem_reclaim(rm, mem_parcel);
++	if (!ret && !E3Q_ASSIGNED(mem_parcel) && !E3Q_POISON(mem_parcel)) {
++		owner = (struct module *)(unsigned long)E3Q_MODULE(mem_parcel);
++		E3Q_MODULE(mem_parcel) = 0;
++		E3Q_STATE(mem_parcel) = E3Q_HOST_OWNED;
++		module_put(owner);
++	} else if (!ret) {
++		ret = -EUCLEAN;
++	}
++out:
++	if (ret) {
++		gh_vm_mem_block_new();
++		E3Q_POISON(mem_parcel) = 1;
++		E3Q_STATE(mem_parcel) = E3Q_QUARANTINED;
++	}
+ 	up_read(&rm_platform_ops_lock);
+ 	return ret;
+ }
+diff --git a/drivers/virt/gunyah/gunyah_qcom.c b/drivers/virt/gunyah/gunyah_qcom.c
+index eba26b8f1..29777ade5 100755
+--- a/drivers/virt/gunyah/gunyah_qcom.c
++++ b/drivers/virt/gunyah/gunyah_qcom.c
+@@ -1,3 +1,5 @@
++/* E3Q_RECLAIM_V1_APPLIED */
++#include "e3q_mem_reclaim.h"
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+@@ -13,23 +15,71 @@
+ #define QCOM_SCM_RM_MANAGED_VMID	0x3A
+ #define QCOM_SCM_MAX_MANAGED_VMID	0x3F
+ 
++
++static u16 qcom_scm_map_vmid(u16 vmid)
++{
++	if (vmid <= QCOM_SCM_MAX_MANAGED_VMID)
++		return vmid;
++
++	return QCOM_SCM_RM_MANAGED_VMID;
++}
++
++static int qcom_scm_gh_rm_restore(struct gh_rm_mem_parcel *p)
++{
++	struct qcom_scm_vmperm host = {
++		.vmid = E3Q_OWNER(p),
++		.perm = QCOM_SCM_PERM_EXEC | QCOM_SCM_PERM_WRITE | QCOM_SCM_PERM_READ,
++	};
++	u64 src = 0, src_cpy;
++	size_t i, n;
++	int ret;
++
++	for (n = 0; n < p->n_acl_entries; n++)
++		src |= BIT_ULL(qcom_scm_map_vmid(le16_to_cpu(p->acl_entries[n].vmid)));
++
++	/* Assignments were made in ascending order. Undo only the known prefix,
++	 * in reverse order, and record each success before attempting the next.
++	 */
++	while (E3Q_ASSIGNED(p)) {
++		i = E3Q_ASSIGNED(p) - 1;
++		src_cpy = src;
++		ret = qcom_scm_assign_mem(le64_to_cpu(p->mem_entries[i].phys_addr),
++					le64_to_cpu(p->mem_entries[i].size),
++					&src_cpy, &host, 1);
++		if (ret) {
++			E3Q_POISON(p) = 1;
++			return ret;
++		}
++		E3Q_ASSIGNED(p)--;
++	}
++	return 0;
++}
++
+ static int qcom_scm_gh_rm_pre_mem_share(void *rm, struct gh_rm_mem_parcel *mem_parcel)
+ {
+ 	struct qcom_scm_vmperm *new_perms;
+ 	u64 src, src_cpy;
+-	int ret = 0, i, n;
+-	u16 vmid;
+-
++	size_t i, n;
++	int ret, rollback;
++	u16 self_vmid, vmid;
++
++	/* Old kernels do not initialize the v1 contract. Refuse before SCM. */
++	if (E3Q_STATE(mem_parcel) != E3Q_PLATFORM_OWNED ||
++	    E3Q_ASSIGNED(mem_parcel) || E3Q_POISON(mem_parcel))
++		return -EOPNOTSUPP;
++	ret = gh_rm_get_vmid(rm, &self_vmid);
++	if (ret)
++		return ret;
++	/* Restore exactly the SCM owner used by the successful outgoing path.
++	 * No fixed Samsung guest/PAS identifiers are changed.
++	 */
++	E3Q_OWNER(mem_parcel) = qcom_scm_map_vmid(self_vmid);
+ 	new_perms = kcalloc(mem_parcel->n_acl_entries, sizeof(*new_perms), GFP_KERNEL);
+ 	if (!new_perms)
+ 		return -ENOMEM;
+-
+ 	for (n = 0; n < mem_parcel->n_acl_entries; n++) {
+ 		vmid = le16_to_cpu(mem_parcel->acl_entries[n].vmid);
+-		if (vmid <= QCOM_SCM_MAX_MANAGED_VMID)
+-			new_perms[n].vmid = vmid;
+-		else
+-			new_perms[n].vmid = QCOM_SCM_RM_MANAGED_VMID;
++		new_perms[n].vmid = qcom_scm_map_vmid(vmid);
+ 		if (mem_parcel->acl_entries[n].perms & GH_RM_ACL_X)
+ 			new_perms[n].perm |= QCOM_SCM_PERM_EXEC;
+ 		if (mem_parcel->acl_entries[n].perms & GH_RM_ACL_W)
+@@ -37,40 +87,25 @@ static int qcom_scm_gh_rm_pre_mem_share(void *rm, struct gh_rm_mem_parcel *mem_p
+ 		if (mem_parcel->acl_entries[n].perms & GH_RM_ACL_R)
+ 			new_perms[n].perm |= QCOM_SCM_PERM_READ;
+ 	}
+-
+-	src = BIT_ULL(QCOM_SCM_VMID_HLOS);
+-
++	src = BIT_ULL(E3Q_OWNER(mem_parcel));
+ 	for (i = 0; i < mem_parcel->n_mem_entries; i++) {
+ 		src_cpy = src;
+ 		ret = qcom_scm_assign_mem(le64_to_cpu(mem_parcel->mem_entries[i].phys_addr),
+-						le64_to_cpu(mem_parcel->mem_entries[i].size),
+-						&src_cpy, new_perms, mem_parcel->n_acl_entries);
+-		if (ret)
+-			break;
+-	}
+-
+-	if (!ret)
+-		goto out;
+-
+-	src = 0;
+-	for (n = 0; n < mem_parcel->n_acl_entries; n++) {
+-		vmid = le16_to_cpu(mem_parcel->acl_entries[n].vmid);
+-		if (vmid <= QCOM_SCM_MAX_MANAGED_VMID)
+-			src |= BIT_ULL(vmid);
+-		else
+-			src |= BIT_ULL(QCOM_SCM_RM_MANAGED_VMID);
+-	}
+-
+-	new_perms[0].vmid = QCOM_SCM_VMID_HLOS;
+-
+-	for (i--; i >= 0; i--) {
+-		src_cpy = src;
+-		WARN_ON_ONCE(qcom_scm_assign_mem(
+-				le64_to_cpu(mem_parcel->mem_entries[i].phys_addr),
+-				le64_to_cpu(mem_parcel->mem_entries[i].size),
+-				&src_cpy, new_perms, 1));
++					le64_to_cpu(mem_parcel->mem_entries[i].size),
++					&src_cpy, new_perms, mem_parcel->n_acl_entries);
++		if (ret) {
++			/* A failed SCM call does not prove zero side effects. Never
++			 * release these pages, even if the known prefix rolls back.
++			 */
++			E3Q_POISON(mem_parcel) = 1;
++			rollback = qcom_scm_gh_rm_restore(mem_parcel);
++			if (rollback)
++				ret = rollback;
++			goto out;
++		}
++		E3Q_ASSIGNED(mem_parcel)++;
+ 	}
+-
++	ret = 0;
+ out:
+ 	kfree(new_perms);
+ 	return ret;
+@@ -78,36 +113,16 @@ out:
+ 
+ static int qcom_scm_gh_rm_post_mem_reclaim(void *rm, struct gh_rm_mem_parcel *mem_parcel)
+ {
+-	struct qcom_scm_vmperm new_perms;
+-	u64 src = 0, src_cpy;
+-	int ret = 0, i, n;
+-	u16 vmid;
+-
+-	new_perms.vmid = QCOM_SCM_VMID_HLOS;
+-	new_perms.perm = QCOM_SCM_PERM_EXEC | QCOM_SCM_PERM_WRITE | QCOM_SCM_PERM_READ;
+-
+-	for (n = 0; n < mem_parcel->n_acl_entries; n++) {
+-		vmid = le16_to_cpu(mem_parcel->acl_entries[n].vmid);
+-		if (vmid <= QCOM_SCM_MAX_MANAGED_VMID)
+-			src |= (1ull << vmid);
+-		else
+-			src |= (1ull << QCOM_SCM_RM_MANAGED_VMID);
+-	}
+-
+-	for (i = 0; i < mem_parcel->n_mem_entries; i++) {
+-		src_cpy = src;
+-		ret = qcom_scm_assign_mem(le64_to_cpu(mem_parcel->mem_entries[i].phys_addr),
+-						le64_to_cpu(mem_parcel->mem_entries[i].size),
+-						&src_cpy, &new_perms, 1);
+-		WARN_ON_ONCE(ret);
+-	}
+-
+-	return ret;
++	/* Uncertain calls are quarantined, not blindly retried. */
++	if (E3Q_POISON(mem_parcel))
++		return -EUCLEAN;
++	return qcom_scm_gh_rm_restore(mem_parcel);
+ }
+ 
+ static struct gh_rm_platform_ops qcom_scm_gh_rm_platform_ops = {
+ 	.pre_mem_share = qcom_scm_gh_rm_pre_mem_share,
+ 	.post_mem_reclaim = qcom_scm_gh_rm_post_mem_reclaim,
++	.android_backport_reserved1 = E3Q_RECLAIM_COOKIE,
+ };
+ 
+ /* {19bd54bd-0b37-571b-946f-609b54539de6} */
+diff --git a/drivers/virt/gunyah/rsc_mgr_rpc.c b/drivers/virt/gunyah/rsc_mgr_rpc.c
+index 3deb2e456..32d9ef4ad 100755
+--- a/drivers/virt/gunyah/rsc_mgr_rpc.c
++++ b/drivers/virt/gunyah/rsc_mgr_rpc.c
+@@ -1,3 +1,5 @@
++/* E3Q_RECLAIM_V1_APPLIED */
++#include "e3q_mem_reclaim.h"
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+@@ -22,6 +24,7 @@
+ #define GH_RM_RPC_VM_INIT			0x5600000B
+ #define GH_RM_RPC_VM_GET_HYP_RESOURCES		0x56000020
+ #define GH_RM_RPC_VM_GET_VMID			0x56000024
++#define GH_RM_RPC_VM_SET_BOOT_CONTEXT 0x56000031
+ #define GH_RM_RPC_VM_SET_FIRMWARE_MEM		0x56000032
+ 
+ struct gh_rm_vm_common_vmid_req {
+@@ -29,6 +32,15 @@ struct gh_rm_vm_common_vmid_req {
+ 	__le16 _padding;
+ } __packed;
+ 
++/* Call: VM_SET_BOOT_CONTEXT */
++struct gh_rm_vm_set_boot_context_req {
++	__le16 vmid;
++	u8 reg_set;
++	u8 reg_idx;
++	__le32 val_low;
++	__le32 val_high;
++} __packed;
++
+ /* Call: MEM_LEND, MEM_SHARE */
+ #define GH_MEM_SHARE_REQ_FLAGS_APPEND		BIT(1)
+ 
+@@ -148,7 +160,11 @@ static int _gh_rm_mem_append(struct gh_rm *rm, u32 mem_handle, bool end_append,
+ 	mem_section->n_entries = cpu_to_le16(n_mem_entries);
+ 	memcpy(mem_section->entries, mem_entries, sizeof(*mem_entries) * n_mem_entries);
+ 
++	pr_info("GH_DIAG rm_append call begin handle=%u entries=%zu end=%u msg_size=%zu\n",
++	    mem_handle, n_mem_entries, (unsigned int)end_append, msg_size);
+ 	ret = gh_rm_call(rm, GH_RM_RPC_MEM_APPEND, msg, msg_size, NULL, NULL);
++	pr_info("GH_DIAG rm_append call end handle=%u entries=%zu end=%u ret=%d\n",
++	    mem_handle, n_mem_entries, (unsigned int)end_append, ret);
+ 	kfree(msg);
+ 
+ 	return ret;
+@@ -159,7 +175,7 @@ static int gh_rm_mem_append(struct gh_rm *rm, u32 mem_handle,
+ {
+ 	bool end_append;
+ 	int ret = 0;
+-	size_t n;
++	size_t n, batch = 0, total_entries = n_mem_entries;
+ 
+ 	while (n_mem_entries) {
+ 		if (n_mem_entries > GH_RM_MAX_MEM_ENTRIES) {
+@@ -170,7 +186,13 @@ static int gh_rm_mem_append(struct gh_rm *rm, u32 mem_handle,
+ 			n = n_mem_entries;
+ 		}
+ 
++		pr_info("GH_DIAG rm_append batch begin handle=%u batch=%zu entries=%zu remaining=%zu total=%zu end=%u\n",
++		    mem_handle, batch, n, n_mem_entries, total_entries,
++		    (unsigned int)end_append);
+ 		ret = _gh_rm_mem_append(rm, mem_handle, end_append, mem_entries, n);
++		pr_info("GH_DIAG rm_append batch end handle=%u batch=%zu ret=%d\n",
++		    mem_handle, batch, ret);
++		batch++;
+ 		if (ret)
+ 			break;
+ 
+@@ -183,7 +205,7 @@ static int gh_rm_mem_append(struct gh_rm *rm, u32 mem_handle,
+ 
+ static int gh_rm_mem_lend_common(struct gh_rm *rm, u32 message_id, struct gh_rm_mem_parcel *p)
+ {
+-	size_t msg_size = 0, initial_mem_entries = p->n_mem_entries, resp_size;
++	size_t msg_size = 0, initial_mem_entries = p->n_mem_entries, resp_size = 0;
+ 	size_t acl_section_size, mem_section_size;
+ 	struct gh_rm_mem_share_req_acl_section *acl_section;
+ 	struct gh_rm_mem_share_req_mem_section *mem_section;
+@@ -244,25 +266,47 @@ static int gh_rm_mem_lend_common(struct gh_rm *rm, u32 message_id, struct gh_rm_
+ 	/* Set n_entries for memory attribute section to 0 */
+ 	*attr_section = 0;
+ 
++	pr_info("GH_DIAG rm_mem_share call begin rpc=%#x label=%u total=%zu initial=%zu append=%u msg_size=%zu\n",
++	    (unsigned int)message_id, p->label, p->n_mem_entries, initial_mem_entries,
++	    (unsigned int)(initial_mem_entries != p->n_mem_entries), msg_size);
+ 	ret = gh_rm_call(rm, message_id, msg, msg_size, (void **)&resp, &resp_size);
++	pr_info("GH_DIAG rm_mem_share call end rpc=%#x label=%u ret=%d resp_size=%zu\n",
++	    (unsigned int)message_id, p->label, ret, resp_size);
+ 	kfree(msg);
+ 
+ 	if (ret) {
+-		gh_rm_platform_post_mem_reclaim(rm, p);
++		/* RM acceptance is unknown without a handle: no unsafe rollback. */
++		E3Q_POISON(p) = 1;
++		gh_vm_mem_block_new();
++		E3Q_STATE(p) = E3Q_QUARANTINED;
+ 		return ret;
+ 	}
+ 
++	if (!resp || resp_size != sizeof(*resp) ||
++	    le32_to_cpu(*resp) == GH_MEM_HANDLE_INVAL) {
++		kfree(resp);
++		E3Q_POISON(p) = 1;
++		gh_vm_mem_block_new();
++		E3Q_STATE(p) = E3Q_QUARANTINED;
++		return -EPROTO;
++	}
++	E3Q_STATE(p) = E3Q_RM_OWNED;
+ 	p->mem_handle = le32_to_cpu(*resp);
++	pr_info("GH_DIAG rm_mem_share handle rpc=%#x label=%u handle=%u\n",
++	    (unsigned int)message_id, p->label, p->mem_handle);
+ 	kfree(resp);
+ 
+ 	if (initial_mem_entries != p->n_mem_entries) {
++		pr_info("GH_DIAG rm_append sequence begin handle=%u remaining=%zu total=%zu\n",
++		    p->mem_handle, p->n_mem_entries - initial_mem_entries,
++		    p->n_mem_entries);
+ 		ret = gh_rm_mem_append(rm, p->mem_handle,
+-					&p->mem_entries[initial_mem_entries],
+-					p->n_mem_entries - initial_mem_entries);
+-		if (ret) {
+-			gh_rm_mem_reclaim(rm, p);
+-			p->mem_handle = GH_MEM_HANDLE_INVAL;
+-		}
++		    &p->mem_entries[initial_mem_entries],
++		    p->n_mem_entries - initial_mem_entries);
++		pr_info("GH_DIAG rm_append sequence end handle=%u ret=%d\n",
++		    p->mem_handle, ret);
++		/* Keep the handle and RM state on APPEND failure. VM teardown
++		 * performs checked reclaim after reset, exactly once. */
+ 	}
+ 
+ 	return ret;
+@@ -307,11 +351,24 @@ int gh_rm_mem_reclaim(struct gh_rm *rm, struct gh_rm_mem_parcel *parcel)
+ 	};
+ 	int ret;
+ 
+-	ret = gh_rm_call(rm, GH_RM_RPC_MEM_RECLAIM, &req, sizeof(req), NULL, NULL);
+-	/* Only call the platform mem reclaim hooks if we reclaimed the memory */
+-	if (ret)
+-		return ret;
+-
++	if (E3Q_POISON(parcel) || E3Q_STATE(parcel) == E3Q_QUARANTINED)
++		return -EUCLEAN;
++	if (E3Q_STATE(parcel) == E3Q_HOST_OWNED)
++		return E3Q_ASSIGNED(parcel) || E3Q_MODULE(parcel) ||
++			parcel->mem_handle != GH_MEM_HANDLE_INVAL ? -EUCLEAN : 0;
++	if (E3Q_STATE(parcel) == E3Q_RM_OWNED) {
++		if (parcel->mem_handle == GH_MEM_HANDLE_INVAL)
++			return -EUCLEAN;
++		ret = gh_rm_call(rm, GH_RM_RPC_MEM_RECLAIM, &req, sizeof(req), NULL, NULL);
++		if (ret) {
++			gh_vm_mem_block_new();
++			E3Q_POISON(parcel) = 1;
++			E3Q_STATE(parcel) = E3Q_QUARANTINED;
++			return ret;
++		}
++		parcel->mem_handle = GH_MEM_HANDLE_INVAL;
++		E3Q_STATE(parcel) = E3Q_PLATFORM_OWNED;
++	}
+ 	return gh_rm_platform_post_mem_reclaim(rm, parcel);
+ }
+ 
+@@ -467,6 +524,27 @@ int gh_rm_vm_init(struct gh_rm *rm, u16 vmid)
+ 	return gh_rm_common_vmid_call(rm, GH_RM_RPC_VM_INIT, vmid);
+ }
+ 
++/**
++ * gh_rm_set_boot_context() - Set initial register context for a VM
++ * @rm: Handle to a Gunyah resource manager
++ * @vmid: VM identifier
++ * @reg_set: Register set selector
++ * @reg_idx: Register index within the selected set
++ * @value: Initial register value
++ */
++int gh_rm_set_boot_context(struct gh_rm *rm, u16 vmid, u8 reg_set, u8 reg_idx, u64 value)
++{
++	struct gh_rm_vm_set_boot_context_req req = {
++		.vmid = cpu_to_le16(vmid),
++		.reg_set = reg_set,
++		.reg_idx = reg_idx,
++		.val_low = cpu_to_le32(lower_32_bits(value)),
++		.val_high = cpu_to_le32(upper_32_bits(value)),
++	};
++
++	return gh_rm_call(rm, GH_RM_RPC_VM_SET_BOOT_CONTEXT, &req, sizeof(req), NULL, NULL);
++}
++
+ /**
+  * gh_rm_get_hyp_resources() - Retrieve hypervisor resources (capabilities) associated with a VM
+  * @rm: Handle to a Gunyah resource manager
+diff --git a/drivers/virt/gunyah/vm_mgr.c b/drivers/virt/gunyah/vm_mgr.c
+index b7b4a5fbc..cfce53796 100755
+--- a/drivers/virt/gunyah/vm_mgr.c
++++ b/drivers/virt/gunyah/vm_mgr.c
+@@ -1,3 +1,4 @@
++/* E3Q_RECLAIM_V1_APPLIED */
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+@@ -22,6 +23,8 @@
+ static void gh_vm_free(struct work_struct *work);
+ 
+ static DEFINE_XARRAY(gh_vm_functions);
++static LIST_HEAD(gh_quarantined_vms);
++static DEFINE_MUTEX(gh_quarantine_lock);
+ 
+ static void gh_vm_put_function(struct gh_vm_function *fn)
+ {
+@@ -465,10 +468,12 @@ static __must_check struct gh_vm *gh_vm_alloc(struct gh_rm *rm)
+ 	init_rwsem(&ghvm->status_lock);
+ 	init_waitqueue_head(&ghvm->vm_status_wait);
+ 	INIT_WORK(&ghvm->free_work, gh_vm_free);
++	INIT_LIST_HEAD(&ghvm->quarantine_node);
+ 	kref_init(&ghvm->kref);
+ 	mutex_init(&ghvm->resources_lock);
+ 	INIT_LIST_HEAD(&ghvm->resources);
+ 	INIT_LIST_HEAD(&ghvm->resource_tickets);
++	xa_init(&ghvm->boot_context);
+ 	init_rwsem(&ghvm->mmio_handler_lock);
+ 	ghvm->mmio_handler_root = RB_ROOT;
+ 	INIT_LIST_HEAD(&ghvm->functions);
+@@ -477,6 +482,93 @@ static __must_check struct gh_vm *gh_vm_alloc(struct gh_rm *rm)
+ 	return ghvm;
+ }
+ 
++static long gh_vm_set_boot_context(struct gh_vm *ghvm,
++				       struct gh_vm_boot_context *boot_ctx)
++{
++	u8 reg_set, reg_index;
++	int ret;
++
++	reg_set = (boot_ctx->reg >> GH_VM_BOOT_CONTEXT_REG_SHIFT) & 0xff;
++	reg_index = boot_ctx->reg & 0xff;
++
++	switch (reg_set) {
++	case REG_SET_X:
++		if (reg_index > 31)
++			return -EINVAL;
++		break;
++	case REG_SET_PC:
++		if (reg_index)
++			return -EINVAL;
++		break;
++	case REG_SET_SP:
++		if (reg_index > 2)
++			return -EINVAL;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	ret = down_read_interruptible(&ghvm->status_lock);
++	if (ret)
++		return ret;
++
++	if (ghvm->vm_status != GH_RM_VM_STATUS_NO_STATE) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	ret = xa_err(xa_store(&ghvm->boot_context, boot_ctx->reg,
++			      (void *)boot_ctx->value, GFP_KERNEL));
++out:
++	up_read(&ghvm->status_lock);
++	return ret;
++}
++
++static bool gh_vm_can_legacy_boot_context_fallback(struct gh_vm *ghvm,
++						 unsigned long reg_set,
++						 unsigned long reg_index,
++						 u64 value)
++{
++	struct gh_vm_mem *mapping;
++
++	if (reg_set != REG_SET_PC || reg_index != 0)
++		return false;
++
++	mapping = gh_vm_mem_find_by_addr(ghvm, ghvm->dtb_config.guest_phys_addr,
++					 ghvm->dtb_config.size);
++	if (!mapping)
++		return false;
++
++	return value == mapping->guest_phys_addr;
++}
++
++static int gh_vm_fill_boot_context(struct gh_vm *ghvm)
++{
++	unsigned long reg_set, reg_index, id;
++	void *entry;
++	u64 value;
++	int ret;
++
++	xa_for_each(&ghvm->boot_context, id, entry) {
++		reg_set = (id >> GH_VM_BOOT_CONTEXT_REG_SHIFT) & 0xff;
++		reg_index = id & 0xff;
++		value = (u64)entry;
++		ret = gh_rm_set_boot_context(ghvm->rm, ghvm->vmid, reg_set, reg_index,
++					     value);
++		if (ret == -EOPNOTSUPP &&
++		    gh_vm_can_legacy_boot_context_fallback(ghvm, reg_set, reg_index,
++							   value)) {
++			dev_warn(ghvm->parent,
++				 "RM boot context unsupported; using legacy zero-offset PC\n");
++			continue;
++		}
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static int gh_vm_start(struct gh_vm *ghvm)
+ {
+ 	struct gh_vm_mem *mapping;
+@@ -487,6 +579,13 @@ static int gh_vm_start(struct gh_vm *ghvm)
+ 	int ret, i, n;
+ 
+ 	down_write(&ghvm->status_lock);
++	if (gh_vm_mem_is_blocked()) {
++		up_write(&ghvm->status_lock);
++		return -EUCLEAN;
++	}
++	pr_info("GH_DIAG vm_start enter status=%u mappings_empty=%u\n",
++		(unsigned int)ghvm->vm_status,
++		(unsigned int)list_empty(&ghvm->memory_mappings));
+ 	if (ghvm->vm_status != GH_RM_VM_STATUS_NO_STATE) {
+ 		up_write(&ghvm->status_lock);
+ 		return 0;
+@@ -497,7 +596,9 @@ static int gh_vm_start(struct gh_vm *ghvm)
+ 	if (ret)
+ 		goto err;
+ 
++	pr_info("GH_DIAG alloc_vmid begin\n");
+ 	ret = gh_rm_alloc_vmid(ghvm->rm, 0);
++	pr_info("GH_DIAG alloc_vmid end ret=%d\n", ret);
+ 	if (ret < 0) {
+ 		gh_rm_notifier_unregister(ghvm->rm, &ghvm->nb);
+ 		goto err;
+@@ -508,6 +609,19 @@ static int gh_vm_start(struct gh_vm *ghvm)
+ 	mutex_lock(&ghvm->mm_lock);
+ 	list_for_each_entry(mapping, &ghvm->memory_mappings, list) {
+ 		mapping->parcel.acl_entries[0].vmid = cpu_to_le16(ghvm->vmid);
++if (mapping->parcel.n_mem_entries > 8192) {
++		    pr_err("GH_DIAG mem_share refused vmid=%u label=%u type=%u entries=%zu limit=%u\n",
++		        ghvm->vmid, mapping->parcel.label,
++		        (unsigned int)mapping->share_type,
++		        mapping->parcel.n_mem_entries, 8192U);
++		    ret = -E2BIG;
++		    goto err;
++		}
++
++				pr_info("GH_DIAG mem_share begin vmid=%u label=%u type=%u entries=%zu\n",
++			ghvm->vmid, mapping->parcel.label,
++			(unsigned int)mapping->share_type,
++			mapping->parcel.n_mem_entries);
+ 		switch (mapping->share_type) {
+ 		case VM_MEM_LEND:
+ 			ret = gh_rm_mem_lend(ghvm->rm, &mapping->parcel);
+@@ -516,6 +630,8 @@ static int gh_vm_start(struct gh_vm *ghvm)
+ 			ret = gh_rm_mem_share(ghvm->rm, &mapping->parcel);
+ 			break;
+ 		}
++		pr_info("GH_DIAG mem_share end vmid=%u label=%u ret=%d handle=%u\n",
++			ghvm->vmid, mapping->parcel.label, ret, mapping->parcel.mem_handle);
+ 		if (ret) {
+ 			dev_warn(ghvm->parent, "Failed to %s parcel %d: %d\n",
+ 				mapping->share_type == VM_MEM_LEND ? "lend" : "share",
+@@ -537,8 +653,13 @@ static int gh_vm_start(struct gh_vm *ghvm)
+ 	mem_handle = mapping->parcel.mem_handle;
+ 	dtb_offset = ghvm->dtb_config.guest_phys_addr - mapping->guest_phys_addr;
+ 
++	pr_info("GH_DIAG vm_configure begin vmid=%u auth=%u handle=%u dtb_offset=%llu dtb_size=%llu\n",
++		ghvm->vmid, (unsigned int)ghvm->auth, mem_handle,
++		(unsigned long long)dtb_offset,
++		(unsigned long long)ghvm->dtb_config.size);
+ 	ret = gh_rm_vm_configure(ghvm->rm, ghvm->vmid, ghvm->auth, mem_handle,
+ 				0, 0, dtb_offset, ghvm->dtb_config.size);
++	pr_info("GH_DIAG vm_configure end vmid=%u ret=%d\n", ghvm->vmid, ret);
+ 	if (ret) {
+ 		dev_warn(ghvm->parent, "Failed to configure VM: %d\n", ret);
+ 		goto err;
+@@ -561,7 +682,9 @@ static int gh_vm_start(struct gh_vm *ghvm)
+ 		}
+ 	}
+ 
++	pr_info("GH_DIAG vm_init begin vmid=%u\n", ghvm->vmid);
+ 	ret = gh_rm_vm_init(ghvm->rm, ghvm->vmid);
++	pr_info("GH_DIAG vm_init end vmid=%u ret=%d\n", ghvm->vmid, ret);
+ 	if (ret) {
+ 		ghvm->vm_status = GH_RM_VM_STATUS_INIT_FAILED;
+ 		dev_warn(ghvm->parent, "Failed to initialize VM: %d\n", ret);
+@@ -569,7 +692,16 @@ static int gh_vm_start(struct gh_vm *ghvm)
+ 	}
+ 	ghvm->vm_status = GH_RM_VM_STATUS_READY;
+ 
++	ret = gh_vm_fill_boot_context(ghvm);
++	if (ret) {
++		dev_warn(ghvm->parent, "Failed to setup boot context: %d\n", ret);
++		goto err;
++	}
++
++	pr_info("GH_DIAG hyp_resources begin vmid=%u\n", ghvm->vmid);
+ 	ret = gh_rm_get_hyp_resources(ghvm->rm, ghvm->vmid, &resources);
++	pr_info("GH_DIAG hyp_resources end vmid=%u ret=%d entries=%u\n",
++		ghvm->vmid, ret, ret ? 0 : le32_to_cpu(resources->n_entries));
+ 	if (ret) {
+ 		dev_warn(ghvm->parent, "Failed to get hypervisor resources for VM: %d\n", ret);
+ 		goto err;
+@@ -582,10 +714,17 @@ static int gh_vm_start(struct gh_vm *ghvm)
+ 			goto err;
+ 		}
+ 
++		pr_info("GH_DIAG resource add begin index=%d type=%u label=%u capid=%llu\n",
++			i, (unsigned int)ghrsc->type, ghrsc->rm_label,
++			(unsigned long long)ghrsc->capid);
+ 		gh_vm_add_resource(ghvm, ghrsc);
++		pr_info("GH_DIAG resource add end index=%d type=%u label=%u\n",
++			i, (unsigned int)ghrsc->type, ghrsc->rm_label);
+ 	}
+ 
++	pr_info("GH_DIAG rm_vm_start begin vmid=%u\n", ghvm->vmid);
+ 	ret = gh_rm_vm_start(ghvm->rm, ghvm->vmid);
++	pr_info("GH_DIAG rm_vm_start end vmid=%u ret=%d\n", ghvm->vmid, ret);
+ 	if (ret) {
+ 		dev_warn(ghvm->parent, "Failed to start VM: %d\n", ret);
+ 		goto err;
+@@ -595,6 +734,8 @@ static int gh_vm_start(struct gh_vm *ghvm)
+ 	up_write(&ghvm->status_lock);
+ 	return ret;
+ err:
++	pr_info("GH_DIAG vm_start exit-error vmid=%u status=%u ret=%d\n",
++		ghvm->vmid, (unsigned int)ghvm->vm_status, ret);
+ 	/* gh_vm_free will handle releasing resources and reclaiming memory */
+ 	up_write(&ghvm->status_lock);
+ 	return ret;
+@@ -680,6 +821,15 @@ static long gh_vm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		r = 0;
+ 		break;
+ 	}
++	case GH_VM_SET_BOOT_CONTEXT: {
++		struct gh_vm_boot_context boot_ctx;
++
++		if (copy_from_user(&boot_ctx, argp, sizeof(boot_ctx)))
++			return -EFAULT;
++
++		r = gh_vm_set_boot_context(ghvm, &boot_ctx);
++		break;
++	}
+ 	case GH_VM_START: {
+ 		r = gh_vm_ensure_started(ghvm);
+ 		break;
+@@ -731,6 +881,15 @@ static void gh_vm_free(struct work_struct *work)
+ 	}
+ 
+ 	gh_vm_mem_reclaim(ghvm);
++	if (!list_empty(&ghvm->memory_mappings)) {
++		/* Keep pins, metadata, mm, RM and module references until reboot.
++		 * No automatic retry and no reuse of this VMID. */
++		mutex_lock(&gh_quarantine_lock);
++		list_add_tail(&ghvm->quarantine_node, &gh_quarantined_vms);
++		mutex_unlock(&gh_quarantine_lock);
++		dev_err(ghvm->parent, "GH_RECLAIM VM quarantined; new VMs blocked until reboot\n");
++		return;
++	}
+ 
+ 	if (ghvm->vm_status > GH_RM_VM_STATUS_NO_STATE) {
+ 		gh_rm_notifier_unregister(ghvm->rm, &ghvm->nb);
+@@ -740,6 +899,7 @@ static void gh_vm_free(struct work_struct *work)
+ 			dev_warn(ghvm->parent, "Failed to deallocate vmid: %d\n", ret);
+ 	}
+ 
++	xa_destroy(&ghvm->boot_context);
+ 	gh_rm_put(ghvm->rm);
+ 	mmdrop(ghvm->mm);
+ 	kfree(ghvm);
+@@ -823,6 +983,8 @@ err_destroy_vm:
+ long gh_dev_vm_mgr_ioctl(struct gh_rm *rm, unsigned int cmd, unsigned long arg)
+ {
+ 	switch (cmd) {
++	case GH_ANDROID_CREATE_CMA_COMPAT_MEM_FD:
++		return gh_cma_compat_create_mem_fd(arg);
+ 	case GH_CREATE_VM:
+ 		return gh_dev_ioctl_create_vm(rm, arg);
+ 	default:
+diff --git a/drivers/virt/gunyah/vm_mgr.h b/drivers/virt/gunyah/vm_mgr.h
+index 6b88ba64e..14109dde0 100755
+--- a/drivers/virt/gunyah/vm_mgr.h
++++ b/drivers/virt/gunyah/vm_mgr.h
+@@ -1,3 +1,4 @@
++/* E3Q_RECLAIM_V1_APPLIED */
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+@@ -14,11 +15,12 @@
+ #include <linux/mutex.h>
+ #include <linux/rwsem.h>
+ #include <linux/wait.h>
++#include <linux/xarray.h>
+ 
+ #include <uapi/linux/gunyah.h>
+ 
+ long gh_dev_vm_mgr_ioctl(struct gh_rm *rm, unsigned int cmd, unsigned long arg);
+-
++long gh_cma_compat_create_mem_fd(unsigned long arg);
+ enum gh_vm_mem_share_type {
+ 	VM_MEM_SHARE,
+ 	VM_MEM_LEND,
+@@ -49,6 +51,7 @@ struct gh_vm {
+ 	struct gh_vm_exit_info exit_info;
+ 
+ 	struct work_struct free_work;
++	struct list_head quarantine_node;
+ 	struct kref kref;
+ 	struct mm_struct *mm; /* userspace tied to this vm */
+ 	struct mutex mm_lock;
+@@ -58,12 +61,15 @@ struct gh_vm {
+ 	struct mutex resources_lock;
+ 	struct list_head resources;
+ 	struct list_head resource_tickets;
++	struct xarray boot_context;
+ 	struct rb_root mmio_handler_root;
+ 	struct rw_semaphore mmio_handler_lock;
+ };
+ 
+ int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *region, bool lend);
+ void gh_vm_mem_reclaim(struct gh_vm *ghvm);
++void gh_vm_mem_block_new(void);
++bool gh_vm_mem_is_blocked(void);
+ struct gh_vm_mem *gh_vm_mem_find_by_addr(struct gh_vm *ghvm, u64 guest_phys_addr, u32 size);
+ 
+ int gh_vm_mmio_write(struct gh_vm *ghvm, u64 addr, u32 len, u64 data);
+diff --git a/drivers/virt/gunyah/vm_mgr_mm.c b/drivers/virt/gunyah/vm_mgr_mm.c
+index 19edb3fef..90583955e 100755
+--- a/drivers/virt/gunyah/vm_mgr_mm.c
++++ b/drivers/virt/gunyah/vm_mgr_mm.c
+@@ -1,3 +1,5 @@
++/* E3Q_RECLAIM_V1_APPLIED */
++#include "e3q_mem_reclaim.h"
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+@@ -7,6 +9,7 @@
+ 
+ #include <linux/gunyah_rsc_mgr.h>
+ #include <linux/mm.h>
++#include <linux/slab.h>
+ 
+ #include <uapi/linux/gunyah.h>
+ 
+@@ -37,28 +40,36 @@ static struct gh_vm_mem *__gh_vm_mem_find_by_label(struct gh_vm *ghvm, u32 label
+ 	return NULL;
+ }
+ 
+-static void gh_vm_mem_reclaim_mapping(struct gh_vm *ghvm, struct gh_vm_mem *mapping)
+-	__must_hold(&ghvm->mm_lock)
++static atomic_t gh_reclaim_blocked = ATOMIC_INIT(0);
++
++void gh_vm_mem_block_new(void)
+ {
+-	int ret = 0;
++	atomic_set(&gh_reclaim_blocked, 1);
++}
+ 
+-	if (mapping->parcel.mem_handle != GH_MEM_HANDLE_INVAL) {
+-		ret = gh_rm_mem_reclaim(ghvm->rm, &mapping->parcel);
+-		if (ret)
+-			pr_warn("Failed to reclaim memory parcel for label %d: %d\n",
+-				mapping->parcel.label, ret);
+-	}
++bool gh_vm_mem_is_blocked(void)
++{
++	return atomic_read(&gh_reclaim_blocked) != 0;
++}
+ 
+-	if (!ret) {
+-		unpin_user_pages(mapping->pages, mapping->npages);
+-		account_locked_vm(ghvm->mm, mapping->npages, false);
++static bool gh_vm_mem_reclaim_mapping(struct gh_vm *ghvm, struct gh_vm_mem *mapping)
++{
++	int ret = gh_rm_mem_reclaim(ghvm->rm, &mapping->parcel);
++
++	if (ret) {
++		pr_err("GH_RECLAIM quarantine label=%u handle=%u state=%llu remaining=%llu ret=%d\n",
++			mapping->parcel.label, mapping->parcel.mem_handle,
++			E3Q_STATE(&mapping->parcel), E3Q_ASSIGNED(&mapping->parcel), ret);
++		gh_vm_mem_block_new();
++		return false;
+ 	}
+-
++	unpin_user_pages(mapping->pages, mapping->npages);
++	account_locked_vm(ghvm->mm, mapping->npages, false);
+ 	kvfree(mapping->pages);
+ 	kfree(mapping->parcel.acl_entries);
+ 	kvfree(mapping->parcel.mem_entries);
+-
+ 	list_del(&mapping->list);
++	return true;
+ }
+ 
+ void gh_vm_mem_reclaim(struct gh_vm *ghvm)
+@@ -68,8 +79,8 @@ void gh_vm_mem_reclaim(struct gh_vm *ghvm)
+ 	mutex_lock(&ghvm->mm_lock);
+ 
+ 	list_for_each_entry_safe(mapping, tmp, &ghvm->memory_mappings, list) {
+-		gh_vm_mem_reclaim_mapping(ghvm, mapping);
+-		kfree(mapping);
++		if (gh_vm_mem_reclaim_mapping(ghvm, mapping))
++			kfree(mapping);
+ 	}
+ 
+ 	mutex_unlock(&ghvm->mm_lock);
+@@ -105,6 +116,12 @@ int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *regio
+ 	size_t entry_size;
+ 	u16 vmid;
+ 
++	pr_info("GH_DIAG mem_alloc enter label=%u lend=%u size=%llu gpa=%#llx uaddr=%#llx\n",
++		region->label, (unsigned int)lend,
++		(unsigned long long)region->memory_size,
++		(unsigned long long)region->guest_phys_addr,
++		(unsigned long long)region->userspace_addr);
++
+ 	if (!region->memory_size || !PAGE_ALIGNED(region->memory_size) ||
+ 		!PAGE_ALIGNED(region->userspace_addr) ||
+ 		!PAGE_ALIGNED(region->guest_phys_addr))
+@@ -159,8 +176,12 @@ int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *regio
+ 	if (region->flags & GH_MEM_ALLOW_WRITE)
+ 		gup_flags |= FOLL_WRITE;
+ 
++	pr_info("GH_DIAG mem_alloc pin begin label=%u npages=%lu\n",
++		region->label, (unsigned long)mapping->npages);
+ 	pinned = pin_user_pages_fast(region->userspace_addr, mapping->npages,
+ 					gup_flags, mapping->pages);
++	pr_info("GH_DIAG mem_alloc pin end label=%u pinned=%d expected=%lu\n",
++		region->label, pinned, (unsigned long)mapping->npages);
+ 	if (pinned < 0) {
+ 		ret = pinned;
+ 		goto free_pages;
+@@ -240,6 +261,9 @@ int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *regio
+ 	}
+ 	parcel->mem_entries[j].size = cpu_to_le64(entry_size);
+ 
++	pr_info("GH_DIAG mem_alloc ready label=%u npages=%lu entries=%zu share=%u\n",
++		parcel->label, (unsigned long)mapping->npages,
++		parcel->n_mem_entries, (unsigned int)mapping->share_type);
+ 	list_add(&mapping->list, &ghvm->memory_mappings);
+ 	mutex_unlock(&ghvm->mm_lock);
+ 	return 0;
+@@ -254,6 +278,7 @@ unlock_pages:
+ free_mapping:
+ 	kvfree(mapping);
+ unlock:
++	pr_info("GH_DIAG mem_alloc fail label=%u ret=%d\n", region->label, ret);
+ 	mutex_unlock(&ghvm->mm_lock);
+ 	return ret;
+ }
+diff --git a/include/linux/gunyah_rsc_mgr.h b/include/linux/gunyah_rsc_mgr.h
+index 0d9ec6d51..b4bf0bf45 100755
+--- a/include/linux/gunyah_rsc_mgr.h
++++ b/include/linux/gunyah_rsc_mgr.h
+@@ -130,6 +130,7 @@ int gh_rm_vm_configure(struct gh_rm *rm, u16 vmid, enum gh_rm_vm_auth_mechanism
+ 			u32 mem_handle, u64 image_offset, u64 image_size,
+ 			u64 dtb_offset, u64 dtb_size);
+ int gh_rm_vm_init(struct gh_rm *rm, u16 vmid);
++int gh_rm_set_boot_context(struct gh_rm *rm, u16 vmid, u8 reg_set, u8 reg_idx, u64 value);
+ 
+ struct gh_rm_hyp_resource {
+ 	u8 type;
+diff --git a/include/uapi/linux/gunyah.h b/include/uapi/linux/gunyah.h
+index a1919c75a..0caf5a872 100755
+--- a/include/uapi/linux/gunyah.h
++++ b/include/uapi/linux/gunyah.h
+@@ -70,7 +70,24 @@ struct gh_vm_dtb_config {
+ };
+ #define GH_VM_SET_DTB_CONFIG	_IOW(GH_IOCTL_TYPE, 0x2, struct gh_vm_dtb_config)
+ 
++enum gh_vm_boot_context_reg {
++	REG_SET_X = 0,
++	REG_SET_PC = 1,
++	REG_SET_SP = 2,
++};
++
++#define GH_VM_BOOT_CONTEXT_REG_SHIFT 8
++#define GH_VM_BOOT_CONTEXT_REG(reg, idx) \
++	((((reg) & 0xff) << GH_VM_BOOT_CONTEXT_REG_SHIFT) | ((idx) & 0xff))
++
++struct gh_vm_boot_context {
++	__u32 reg;
++	__u32 reserved;
++	__u64 value;
++};
++
+ #define GH_VM_START		_IO(GH_IOCTL_TYPE, 0x3)
++#define GH_VM_SET_BOOT_CONTEXT _IOW(GH_IOCTL_TYPE, 0xa, struct gh_vm_boot_context)
+ 
+ /**
+  * enum gh_fn_type - Valid types of Gunyah VM functions
+@@ -297,6 +314,10 @@ struct gh_vcpu_run {
+  */
+ #define GH_ANDROID_IOCTL_TYPE		'A'
+ 
++
++/* e3q bounded-extent userspace RAM compatibility ABI. */
++#define GH_ANDROID_CREATE_CMA_COMPAT_MEM_FD \
++	_IOW(GH_ANDROID_IOCTL_TYPE, 0x20, __u64)
+ #define GH_VM_ANDROID_LEND_USER_MEM	_IOW(GH_ANDROID_IOCTL_TYPE, 0x11, \
+ 						struct gh_userspace_memory_region)
+ 
+diff --git a/modules.bzl b/modules.bzl
+index 52d92225a..3867abae1 100755
+--- a/modules.bzl
++++ b/modules.bzl
+@@ -79,6 +79,9 @@ _ARM_GKI_MODULES_LIST = [
+ _ARM64_GKI_MODULES_LIST = [
+     # keep sorted
+     "arch/arm64/geniezone/gzvm.ko",
++    "drivers/firmware/qcom-scm.ko",
++    "drivers/virt/gunyah/gunyah_qcom.ko",
++
+ ]
+ 
+ _RISCV64_GKI_MODULES_LIST = [
