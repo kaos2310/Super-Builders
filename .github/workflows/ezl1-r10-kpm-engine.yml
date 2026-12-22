@@ -54,9 +54,25 @@ jobs:
           git -C "$work/nova" fetch --no-tags --depth=1 https://git.nya.shirkneko.top:20003/shirkneko/SukiSU 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
           git -C "$work/nova" checkout -q --detach FETCH_HEAD
           test "$(git -C "$work/nova" rev-parse HEAD)" = 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+          # Resolve the original immutable audited commit at the relocated
+          # upstream or an exact mirror. A different engine revision is not
+          # an acceptable fallback.
+          git init -q "$work/KernelPatch"
+          pin=6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678
+          found=0
+          for url in \
+            https://git.nya.shirkneko.top:20003/shirkneko/SukiSU_KernelPatch_patch.git \
+            https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch.git \
+            https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch.git \
+            https://github.com/SukiSU-Ultra/SukiSU_KernelPatch_patch.git; do
+            if git -C "$work/KernelPatch" fetch --no-tags "$url" "$pin"; then found=1; break; fi
+          done
+          test "$found" = 1
+          git -C "$work/KernelPatch" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/KernelPatch" rev-parse HEAD)" = "$pin"
           # The old Controller's engine helper restores audited protected
           # input handling. No actual kernel Image is transformed here.
-          python3 -B "$helpers/build_and_patch.py" --ksu "$work/nova" --work-dir "$work" --output "$out"
+          python3 -B "$helpers/build_and_patch.py" --ksu "$work/nova" --work-dir "$work" --output "$out" --engine "$work/KernelPatch"
           test -s "$out/KPM-ABI-TESTS.json"
           test -s "$out/ENGINE-BUILD.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
