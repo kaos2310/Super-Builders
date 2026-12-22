@@ -1,0 +1,274 @@
+name: EZL1 Nova 35204 and SUSFS 2.4.0 R10 native candidate build
+run-name: SM-S928B EZL1 R10 native adapter and full Image diagnostic build
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-native-build.yml'
+      - 'ports/r10/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ezl1-r10-native-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source-preflight:
+    name: Build reconciled native source candidate without releasing partial Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      NOVA_PIN: 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+      SUSFS_PIN: a660a45bb3c41394d62a91b505e003f0ee6c59f5
+      SAMSUNG_PIN: a0b4d20cf92723c7746d3b2fbcd2b042efd20612
+      TARGET_FIRMWARE: S928BXXS6EZL1
+      TARGET_CSC: EUX
+      TARGET_RELEASE: 6.1.162-android14-11-34343818-abS928BXXS6EZL1
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Record exact target and current candidate configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/r10-report"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          config = {}
+          for line in Path("profile/kernel.config").read_text().splitlines():
+              if line.startswith("CONFIG_") and "=" in line:
+                  name, value = line.split("=", 1)
+                  config[name] = value
+              elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
+                  config[line[2:-11]] = "n"
+          enabled = """KSU KSU_MANUAL_SU KPM KSU_SUSFS KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_UID_GATED_HIDING KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP KSU_SUSFS_SUS_KSTAT_REDIRECT KSU_SUSFS_UNICODE_FILTER KSU_SUSFS_HIDDEN_NAME GUNYAH GUNYAH_PLATFORM_HOOKS GUNYAH_VCPU GUNYAH_IRQFD GUNYAH_IOEVENTFD DIRECT_RECLAIM_FILE_PAGES_ONLY BALANCE_ANON_FILE_RECLAIM EROFS_FS_ZIP_LZMA XZ_DEC_MICROLZMA ZRAM ZRAM_DEF_COMP_LZ4KD WIREGUARD TCP_CONG_BBR LTO_CLANG_THIN MODVERSIONS SECURITY_SELINUX ARM64_PTR_AUTH NAMESPACES IPC_NS PID_NS USER_NS NET_NS CGROUPS CGROUP_BPF BPF BPF_SYSCALL MEMCG SYSVIPC POSIX_MQUEUE DEVTMPFS BLK_DEV_LOOP EXT4_FS OVERLAY_FS FUSE_FS TUN VETH BRIDGE NF_CONNTRACK NF_NAT IP_NF_NAT IP6_NF_NAT IP_SET IKCONFIG IKCONFIG_PROC""".split()
+          disabled = "CGROUP_PIDS CFS_BANDWIDTH LRU_GEN_STATS".split()
+          expected = {**{"CONFIG_"+k: "y" for k in enabled},
+                      **{"CONFIG_"+k: "n" for k in disabled}}
+          mismatches = {k: {"expected": v, "actual": config.get(k, "absent")}
+                        for k, v in expected.items() if config.get(k, "absent") != v}
+          report = {
+              "stage": "native-source-candidate-and-image-diagnostics",
+              "firmware": os.environ["TARGET_FIRMWARE"],
+              "csc": os.environ["TARGET_CSC"],
+              "kernel_release": os.environ["TARGET_RELEASE"],
+              "nova": os.environ["NOVA_PIN"],
+              "susfs": os.environ["SUSFS_PIN"],
+              "samsung_base": os.environ["SAMSUNG_PIN"],
+              "reference": "9ba216c256d3453b47bdff2ff62f05efa05a084b",
+              "reference_image_sha256": "0e702f0603f1b4fb9fff2bf8cdff1a26bc57d016845b731d0297317f342c3e89",
+              "config_checks": len(expected),
+              "config_passed": len(expected)-len(mismatches),
+              "config_mismatches": mismatches,
+              "compile_completed": False,
+              "stock_dlkm_crc_checked": False,
+              "kpm_engine_abi_checked": False,
+              "device_boot_tested": False,
+              "flashable": False,
+          }
+          path = Path(os.environ["RUNNER_TEMP"])/"r10-report"/"preflight.json"
+          path.write_text(json.dumps(report,indent=2)+"\n")
+          print(path.read_text())
+          PY
+      - name: Fetch upstream pinned sources and check EZL1 patch compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          mkdir -p "$work"
+          fetch_pin() {
+            local dir="$1" url="$2" pin="$3"
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$url"
+            git -C "$dir" fetch --no-tags --depth=1 origin "$pin"
+            git -C "$dir" checkout --detach -q FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
+          }
+          fetch_pin "$work/nova" https://git.nya.shirkneko.top:20003/shirkneko/SukiSU "$NOVA_PIN"
+          fetch_pin "$work/susfs" https://gitlab.com/simonpunk/susfs4ksu.git "$SUSFS_PIN"
+          grep -E 'SUSFS_VERSION[[:space:]]+"v2\.4\.0"' "$work/susfs/kernel_patches/include/linux/susfs.h"
+          printf 'nova=%s\nsusfs=%s\n' "$(git -C "$work/nova" rev-parse HEAD)" "$(git -C "$work/susfs" rev-parse HEAD)" > "$report/source-pins.txt"
+          git init -q "$work/samsung"
+          git -C "$work/samsung" remote add origin https://github.com/bushman74/SM-S928B-Kernel.git
+          git -C "$work/samsung" sparse-checkout set kernel_platform/common
+          git -C "$work/samsung" fetch --filter=blob:none --depth=1 origin "$SAMSUNG_PIN"
+          git -C "$work/samsung" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/samsung" rev-parse HEAD)" = "$SAMSUNG_PIN"
+          printf 'samsung=%s\n' "$SAMSUNG_PIN" >> "$report/source-pins.txt"
+          mv "$work/samsung/kernel_platform/common" "$work/common"
+          git -C "$work/common" apply --check "$GITHUB_WORKSPACE/profile/samsung-ezl1.patch"
+          git -C "$work/common" apply "$GITHUB_WORKSPACE/profile/samsung-ezl1.patch"
+          patch="$work/susfs/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"
+          sha256sum "$patch" > "$report/susfs-patch-sha256.txt"
+          rc=0
+          git -C "$work/common" apply --check "$patch" > "$report/susfs-gki-apply-check.txt" 2>&1 || rc=$?
+          cat "$report/susfs-gki-apply-check.txt"
+          printf '%s\n' "$rc" > "$report/susfs-gki-apply-exit.txt"
+          python3 "$GITHUB_WORKSPACE/ci/r10/assemble-susfs.py" "$patch" "$GITHUB_WORKSPACE/ci/r10/susfs-ezl1-five.patch" "$work/susfs-port.patch"
+          sha256sum "$work/susfs-port.patch" > "$report/resolved-patch-sha256.txt"
+          git -C "$work/common" apply --check "$work/susfs-port.patch" 2>&1 | tee "$report/resolved-apply-check.txt"
+          git -C "$work/common" apply "$work/susfs-port.patch"
+          test -z "$(find "$work/common" -name '*.rej' -print -quit)"
+          grep -F 'ksu_boot_prepare_init_read(fd);' "$work/common/fs/read_write.c"
+          cp -a "$work/susfs/kernel_patches/fs/." "$work/common/fs/"
+          cp -a "$work/susfs/kernel_patches/include/linux/." "$work/common/include/linux/"
+          printf '0\n' > "$report/resolved-apply-exit.txt"
+      - name: Checkout immutable previous full-feature controller for compatibility review
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: 9ba216c256d3453b47bdff2ff62f05efa05a084b
+          path: r10-reference
+          sparse-checkout: build-center/ci/compat
+          persist-credentials: false
+      - name: Apply exact reconciled Nova source adapter and preserve EZL1 boot integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          profile="$GITHUB_WORKSPACE/profile"
+          common="$work/common"
+          nova="$work/nova"
+          old="$GITHUB_WORKSPACE/r10-reference/build-center/ci/compat/nova-35004.patch"
+          python3 "$GITHUB_WORKSPACE/ports/r10/assemble-native.py" "$old" "$GITHUB_WORKSPACE/ports/r10/nova35204-manual-four.patch" "$work/native-adapter.patch"
+          git -C "$nova" apply --check "$work/native-adapter.patch" 2>&1 | tee "$report/native-adapter-apply-check.txt"
+          git -C "$nova" apply "$work/native-adapter.patch"
+          printf '0\n' > "$report/native-adapter-apply-exit.txt"
+          git -C "$nova" diff --stat > "$report/native-adapter-diff-stat.txt"
+          install -m 0644 "$profile/ksu_boot_rc.h" "$common/include/linux/ksu_boot_rc.h"
+          install -m 0644 "$profile/samsung-ezl1-gki-certificates.pem" "$common/certs/samsung-ezl1-gki-certificates.pem"
+          python3 "$GITHUB_WORKSPACE/ports/r10/native-boot.py" "$common" "$nova" "$profile" "$work/susfs-port.patch"
+          git -C "$common" apply --reverse --check "$work/susfs-manual-selinux.reverse.patch"
+          git -C "$common" apply --reverse "$work/susfs-manual-selinux.reverse.patch"
+          # The native Nova SELinux implementation remains from the exact
+          # 35204 source. Do not retain duplicate manual type-list helpers.
+          python3 - "$common" "$nova" <<'PY'
+          from pathlib import Path
+          import re, sys
+          common,nova=map(Path,sys.argv[1:])
+          p=common/"fs/susfs.c"
+          s=p.read_text()
+          marker="static DEFINE_MUTEX(susfs_mutex_lock_sus_type);"
+          if marker in s:
+              assert s.count(marker)==1
+              a=s.index(marker)
+              if s[:a].endswith("/* selinux hide */\n"):
+                  a-=len("/* selinux hide */\n")
+              b=s.index("/* sus_path */",a)
+              p.write_text(s[:a]+s[b:])
+          p=nova/"kernel/Kbuild"
+          s=p.read_text()
+          for name,value in (("VERSION_BASE","30000"),("VERSION_OFFSET","996")):
+              assert re.search("^"+name+r"\s*:=\s*"+value+r"\s*$",s,re.M), name
+          for name,value in (("LOCAL_COUNT","4208"),("KSU_VERSION","35204"),("KSU_VERSION_FULL","v3.0.1-0635e35c@ezl1-r10-native-candidate")):
+              s,n=re.subn("^"+name+r"\s*:=.*$",lambda m:name+" := "+value,s,flags=re.M)
+              assert n==1, name
+          p.write_text(s)
+          PY
+          test -f "$nova/kernel/extension/kpm/kpm.c"
+          git -C "$nova" ls-tree -r HEAD kernel/extension/kpm > "$report/kpm-source-tree.txt"
+          if [[ ! -e "$nova/kernel/include/uapi" && ! -L "$nova/kernel/include/uapi" ]]; then ln -s ../../uapi "$nova/kernel/include/uapi"; fi
+          ln -s ../../nova/kernel "$common/drivers/kernelsu"
+          printf '0\n' > "$report/native-source-assembled-exit.txt"
+      - name: Compile native Nova and SUSFS; attempt complete kernel Image linkage
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          profile="$GITHUB_WORKSPACE/profile"
+          common="$work/common"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libelf-dev libssl-dev flex bison bc dwarves
+          fetch_tools() {
+            local url=$1 destination=$2
+            mkdir -p "$destination"
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 600 "$url" | tar -xz -C "$destination"
+          }
+          fetch_tools "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/382db94fa9597402b69e252c36bf9902cc283b82/clang-r487747c.tar.gz" "$work/clang"
+          fetch_tools "https://android.googlesource.com/kernel/prebuilts/build-tools/+archive/e905be252a53d20c52bd9e59df3ff8fdd46b9eab/linux-x86.tar.gz" "$work/kernel-tools"
+          export PATH="$work/clang/bin:$work/kernel-tools/bin:$PATH"
+          mkdir -p "$work/build"
+          cp "$profile/kernel.config" "$work/build/.config"
+          cp "$profile/abi_symbollist.raw" "$work/build/abi_symbollist.raw"
+          for opt in KPM KSU_SUSFS KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP; do
+            "$common/scripts/config" --file "$work/build/.config" --enable "$opt"
+          done
+          args=(-C "$common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE")
+          make "${args[@]}" olddefconfig 2>&1 | tee "$report/probe-config.log"
+          cp "$work/build/.config" "$report/probe.config"
+          for opt in KSU KPM KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_OPEN_REDIRECT KDP KDP_NS KDP_CRED RKP ARM64_PTR_AUTH ARM64_PTR_AUTH_KERNEL MODVERSIONS SECURITY_SELINUX SECURITY_DEFEX; do
+            grep -Fx "CONFIG_$opt=y" "$work/build/.config"
+          done
+          rc=0
+          make "${args[@]}" -j"$(nproc)" prepare 2>&1 | tee "$report/probe-prepare.log" || rc=$?
+          printf '%s\n' "$rc" > "$report/probe-prepare-exit.txt"
+          test "$rc" = 0
+          # A directory-only driver build does not traverse security/selinux/
+          # first, unlike a full kernel build. Generate the two real policy
+          # headers with Samsung's own host generator, not static placeholders.
+          make "${args[@]}" -j"$(nproc)" scripts/selinux/genheaders/ 2>&1 | tee "$report/probe-selinux-genheaders.log"
+          mkdir -p "$work/build/security/selinux"
+          "$work/build/scripts/selinux/genheaders/genheaders" \
+            "$work/build/security/selinux/flask.h" \
+            "$work/build/security/selinux/av_permissions.h"
+          test -s "$work/build/security/selinux/flask.h"
+          test -s "$work/build/security/selinux/av_permissions.h"
+          (cd "$work/build/security/selinux" && sha256sum flask.h av_permissions.h) > "$report/probe-selinux-headers.sha256"
+          rc=0
+          make "${args[@]}" -k -j"$(nproc)" fs/exec.o fs/namei.o fs/namespace.o fs/proc/base.o fs/read_write.o fs/susfs.o 2>&1 | tee "$report/probe-compile.log" || rc=$?
+          printf '%s\n' "$rc" > "$report/probe-compile-exit.txt"
+          # Compile the actual Nova driver as well, including KPM. Preserve
+          # both independent exit codes for the next native-runtime port.
+          krc=0
+          make "${args[@]}" -k -j"$(nproc)" drivers/kernelsu/ 2>&1 | tee "$report/probe-nova-kpm-compile.log" || krc=$?
+          printf '%s\n' "$krc" > "$report/probe-nova-kpm-exit.txt"
+          test "$rc" = 0 && test "$krc" = 0
+          # The full binary build is diagnostic until every prior feature
+          # and the stock-module ABI have been revalidated. No Image upload.
+          rc=0
+          make "${args[@]}" -j"$(nproc)" Image modules 2>&1 | tee "$report/native-image-build.log" || rc=$?
+          printf '%s\n' "$rc" > "$report/native-image-build-exit.txt"
+          if [[ "$rc" == 0 ]]; then
+            sha256sum "$work/build/arch/arm64/boot/Image" > "$report/native-image.sha256"
+            LC_ALL=C sort "$work/build/Module.symvers" | sha256sum > "$report/native-symvers.sha256"
+          fi
+          exit "$rc"
+      - name: Fail closed while source or full feature parity is unproven
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          r=Path(os.environ["RUNNER_TEMP"])/"r10-report"
+          d=json.loads((r/"preflight.json").read_text())
+          p=r/"susfs-gki-apply-exit.txt"
+          d["upstream_patch_apply_check"] = int(p.read_text()) == 0 if p.is_file() else None
+          d["reviewed_patch_apply_check"] = (r/"resolved-apply-exit.txt").is_file()
+          d["affected_object_compile_checked"] = (r/"probe-compile-exit.txt").is_file()
+          d["affected_object_compile_passed"] = (r/"probe-compile-exit.txt").is_file() and (r/"probe-compile-exit.txt").read_text().strip() == "0"
+          d["nova_kpm_driver_compile_passed"] = (r/"probe-nova-kpm-exit.txt").is_file() and (r/"probe-nova-kpm-exit.txt").read_text().strip() == "0"
+          d["native_adapter_applied"] = (r/"native-adapter-apply-exit.txt").is_file()
+          d["native_source_assembled"] = (r/"native-source-assembled-exit.txt").is_file()
+          d["native_image_link_completed"] = (r/"native-image-build-exit.txt").is_file() and (r/"native-image-build-exit.txt").read_text().strip() == "0"
+          d["source_fetch_checked"] = (r/"source-pins.txt").is_file()
+          d["release_decision"] = "BLOCKED: native Nova runtime integration, complete feature parity, full Image compilation, KPM ABI and stock DLKM audit still required"
+          (r/"preflight.json").write_text(json.dumps(d,indent=2)+"\n")
+          print(json.dumps(d,indent=2))
+          print("No kernel or AnyKernel3 archive may be released from this diagnostic workflow.")
+          raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: S928BXXS6EZL1-EUX-Nova35204-SUSFS240-R10-NATIVE-IMAGE-DIAGNOSTICS-NOT-FLASHABLE
+          path: ${{ runner.temp }}/r10-report/
+          if-no-files-found: error
+          retention-days: 30
