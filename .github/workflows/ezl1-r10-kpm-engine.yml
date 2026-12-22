@@ -1,0 +1,68 @@
+name: R10 pinned KPM engine and Nova ABI validation
+run-name: SM-S928B EZL1 Nova35204 paired KPM engine build
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-kpm-engine.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  engine-abi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: f269b2d31779901efe920c3c8a3f00838e35e119
+          path: builder
+          sparse-checkout: android14-6.1/build-helpers/sukisu-kpm-41165
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: 9ba216c256d3453b47bdff2ff62f05efa05a084b
+          path: controller
+          sparse-checkout: build-center/ci
+          persist-credentials: false
+      - name: Explicitly pair immutable older engine with exact Nova35204 and test ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-kpm"
+          out="$work/audit"
+          mkdir -p "$out"
+          helpers="$work/helpers"
+          cp -a "$GITHUB_WORKSPACE/builder/android14-6.1/build-helpers/sukisu-kpm-41165" "$helpers"
+          python3 - "$GITHUB_WORKSPACE/controller/build-center/ci/nova.py" "$helpers" <<'PY'
+          import importlib.util
+          from pathlib import Path
+          import sys
+          path,root=map(Path,sys.argv[1:])
+          spec=importlib.util.spec_from_file_location("nova",path)
+          mod=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          mod.prepare_nova_kpm(root)
+          p=root/"build_and_patch.py"
+          s=p.read_text()
+          old="SUKISU_PIN='d7d042816b82b200c25b3a93dcc158ba0307cabf'"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,"SUKISU_PIN='0635e35c6e6348f3be3502b1cadc56dfa9684ba5'"))
+          PY
+          git init -q "$work/nova"
+          git -C "$work/nova" fetch --no-tags --depth=1 https://git.nya.shirkneko.top:20003/shirkneko/SukiSU 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+          git -C "$work/nova" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/nova" rev-parse HEAD)" = 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+          # The old Controller's engine helper restores audited protected
+          # input handling. No actual kernel Image is transformed here.
+          python3 -B "$helpers/build_and_patch.py" --ksu "$work/nova" --work-dir "$work" --output "$out"
+          test -s "$out/KPM-ABI-TESTS.json"
+          test -s "$out/ENGINE-BUILD.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-Nova35204-KPM-engine-ABI-diagnostics-NOT-A-KERNEL
+          path: ${{ runner.temp }}/r10-kpm/audit/
+          if-no-files-found: warn
+          retention-days: 30
