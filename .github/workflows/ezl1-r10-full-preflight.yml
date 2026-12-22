@@ -190,6 +190,17 @@ jobs:
           make "${args[@]}" -j"$(nproc)" prepare 2>&1 | tee "$report/probe-prepare.log" || rc=$?
           printf '%s\n' "$rc" > "$report/probe-prepare-exit.txt"
           test "$rc" = 0
+          # A directory-only driver build does not traverse security/selinux/
+          # first, unlike a full kernel build. Generate the two real policy
+          # headers with Samsung's own host generator, not static placeholders.
+          make "${args[@]}" -j"$(nproc)" scripts/selinux/genheaders/ 2>&1 | tee "$report/probe-selinux-genheaders.log"
+          mkdir -p "$work/build/security/selinux"
+          "$work/build/scripts/selinux/genheaders/genheaders" \
+            "$work/build/security/selinux/flask.h" \
+            "$work/build/security/selinux/av_permissions.h"
+          test -s "$work/build/security/selinux/flask.h"
+          test -s "$work/build/security/selinux/av_permissions.h"
+          (cd "$work/build/security/selinux" && sha256sum flask.h av_permissions.h) > "$report/probe-selinux-headers.sha256"
           rc=0
           make "${args[@]}" -k -j"$(nproc)" fs/exec.o fs/namei.o fs/namespace.o fs/proc/base.o fs/read_write.o fs/susfs.o 2>&1 | tee "$report/probe-compile.log" || rc=$?
           printf '%s\n' "$rc" > "$report/probe-compile-exit.txt"
