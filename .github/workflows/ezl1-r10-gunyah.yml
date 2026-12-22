@@ -1,0 +1,61 @@
+name: R10 Gunyah adaptive backing and reclaim port
+run-name: SM-S928B EZL1 Gunyah reference feature source port
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-gunyah.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gunyah-port:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: f269b2d31779901efe920c3c8a3f00838e35e119
+          path: r10-reference-builder
+          sparse-checkout: android14-6.1/build-helpers
+          persist-credentials: false
+      - name: Apply exact prior Gunyah chain and run reference host tests on EZL1
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-gunyah"
+          report="$work/report"
+          repo="$work/samsung"
+          common="$repo/kernel_platform/common"
+          mkdir -p "$report"
+          git init -q "$repo"
+          git -C "$repo" remote add origin https://github.com/bushman74/SM-S928B-Kernel.git
+          git -C "$repo" sparse-checkout set kernel_platform/common
+          git -C "$repo" fetch --filter=blob:none --depth=1 origin a0b4d20cf92723c7746d3b2fbcd2b042efd20612
+          git -C "$repo" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = a0b4d20cf92723c7746d3b2fbcd2b042efd20612
+          git -C "$repo" apply --check --directory=kernel_platform/common "$GITHUB_WORKSPACE/profile/samsung-ezl1.patch"
+          git -C "$repo" apply --directory=kernel_platform/common "$GITHUB_WORKSPACE/profile/samsung-ezl1.patch"
+          git -C "$repo" -c user.name=R10-CI -c user.email=ci@example.invalid commit -am 'Local ephemeral EZL1 patched baseline'
+          helpers="$GITHUB_WORKSPACE/r10-reference-builder/android14-6.1/build-helpers"
+          bash "$helpers/apply-e3q-gunyah-vm-metadata-allocation.sh" "$common" 2>&1 | tee "$report/gunyah-baseline.log"
+          python3 "$helpers/test-e3q-gunyah-adaptive-backing.py" 2>&1 | tee "$report/gunyah-adaptive-tests.log"
+          python3 "$helpers/patch-e3q-gunyah-adaptive-backing.py" "$common" 2>&1 | tee "$report/gunyah-adaptive-port.log"
+          python3 "$helpers/patch-e3q-gunyah-reclaim.py" "$common" 2>&1 | tee "$report/gunyah-reclaim-port.log"
+          python3 "$helpers/test-e3q-gunyah-reclaim.py" --kernel "$common" 2>&1 | tee "$report/gunyah-reclaim-tests.log"
+          git -C "$repo" add -N kernel_platform/common
+          git -C "$repo" diff --relative=kernel_platform/common --check
+          git -C "$repo" diff --relative=kernel_platform/common --binary > "$report/gunyah-ezl1.patch"
+          test -s "$report/gunyah-ezl1.patch"
+          sha256sum "$report/gunyah-ezl1.patch" > "$report/gunyah-ezl1.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-Gunyah-EZL1-source-port-and-tests-NOT-FLASHABLE
+          path: ${{ runner.temp }}/r10-gunyah/report/
+          if-no-files-found: warn
+          retention-days: 30
