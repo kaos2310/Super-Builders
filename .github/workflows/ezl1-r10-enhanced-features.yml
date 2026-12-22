@@ -201,7 +201,26 @@ jobs:
           export SUSFS_EXPECTED_VERSION=v2.4.0
           bash "$helpers/apply-enhanced-susfs-v2.2.sh" "$common" "$nova" "$builder/SukiSU-Ultra/patches/51_enhanced_susfs-android14-6.1.patch" 2>&1 | tee "$report/enhanced-susfs.log"
           bash "$helpers/apply-susfs-bootconfig-static-key-fix.sh" "$common" 2>&1 | tee "$report/bootconfig-fix.log"
-          bash "$helpers/configure-susfs-log-default.sh" "$common" 2>&1 | tee "$report/log-default.log"
+          # SUSFS 2.4.0 moved the symbol-list handling from kernel/kallsyms.c
+          # to the host kallsyms generator. Reuse just the logging state fix,
+          # not the incompatible 2.3.x runtime-filter helper.
+          python3 - "$helpers/configure-susfs-log-default.sh" "$work/log-only.sh" "$common" <<'PY'
+          from pathlib import Path
+          import sys
+          old, out, common = map(Path, sys.argv[1:])
+          s = old.read_text()
+          anchor = '\nKALLSYMS_HARDENER='
+          assert s.count(anchor) == 1, "unexpected reference helper layout"
+          host = (common / "scripts/kallsyms.c").read_text()
+          link = (common / "scripts/link-vmlinux.sh").read_text()
+          assert "static int ksu_susfs_symbol_hide;" in host
+          assert '"--ksu-susfs-symbol-hide"' in host or '"ksu-susfs-symbol-hide"' in host
+          assert "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS" in link
+          assert "--ksu-susfs-symbol-hide" in link
+          out.write_text(s.split(anchor, 1)[0] + "\n")
+          print("SUSFS 2.4.0 upstream host symbol handling preserved; obsolete old runtime filter not replayed")
+          PY
+          bash "$work/log-only.sh" "$common" 2>&1 | tee "$report/log-default.log"
           p="$builder/SukiSU-Ultra/patches/60_zeromount-android14-6.1.patch"
           # Do not replay conflicting task-mmu/stat hooks or unrelated
           # defconfig changes. Retain the old structural VFS reconciliation.
