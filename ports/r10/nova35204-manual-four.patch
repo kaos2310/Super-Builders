@@ -1,0 +1,792 @@
+diff --git a/kernel/core/init.c b/kernel/core/init.c
+--- a/kernel/core/init.c
++++ b/kernel/core/init.c
+@@ -6,6 +6,9 @@
+ #include <linux/sched.h>
+ #include <linux/workqueue.h>
+ #include <linux/moduleparam.h>
++#include <linux/susfs.h>
++#include "hook/setuid_hook.h"
++#include "feature/sucompat.h"
+ 
+ #include "policy/allowlist.h"
+ #include "policy/app_profile.h"
+@@ -157,12 +160,9 @@
+         return ret;
+     }
+ 
+-    if (spoof_release || spoof_version) {
++    if (spoof_release || spoof_version)
+         ksu_spoof_version(spoof_release, spoof_version);
+-    }
+-
+-    ksu_syscall_hook_init();
+-
++    susfs_init();
+     ksu_feature_init();
+     ksu_sulog_init();
+     ksu_adb_root_init();
+@@ -172,78 +172,21 @@
+     ksu_shell_su_adb_only_init();
+ 
+     ksu_supercalls_init();
+-    ksu_app_profile_init();
+     ksu_extension_init();
+     ksu_extension_register_all();
+-
+-    if (ksu_late_loaded) {
+-        pr_info("late load mode, skipping kprobe hooks\n");
+-
+-        apply_kernelsu_rules();
+-        cache_sid();
+-        setup_ksu_cred();
+-
+-        // Grant current process (ksud late-load) root
+-        // with KSU SELinux domain before enforcing SELinux, so it
+-        // can continue to access /data/app etc. after enforcement.
+-        escape_to_root_for_init();
+-
+-        ksu_allowlist_init();
+-        ksu_load_allow_list();
+-        ksu_dynamic_manager_load();
+-
+-        ksu_stop_ksud_execve_hook();
+-        ksu_syscall_hook_manager_init();
+-
+-        ksu_throne_tracker_init();
+-        ksu_observer_init();
+-        ksu_file_wrapper_init();
+-
+-        ksu_boot_completed = true;
+-        track_throne(false);
+-
+-        ksu_avc_spoof_late_init();
+-        ksu_feature_apply_forced();
+-        ksu_extension_apply_forced();
+-
+-        if (!getenforce()) {
+-            pr_info("Permissive SELinux, enforcing\n");
+-            setenforce(true);
+-        }
+-
+-    } else {
+-        ksu_syscall_hook_manager_init();
+-
+-        ksu_allowlist_init();
+-
+-        ksu_throne_tracker_init();
+-
+-        ksu_ksud_init();
+-
+-        ksu_preinit_init();
+-
+-        ksu_file_wrapper_init();
+-    }
+-
+-#ifdef MODULE
+-#ifndef CONFIG_KSU_DEBUG
+-    kobject_del(&THIS_MODULE->mkobj.kobj);
+-#endif
+-#endif
++    ksu_sucompat_init();
++    ksu_setuid_hook_init();
++    ksu_allowlist_init();
++    ksu_throne_tracker_init();
++    ksu_ksud_init();
++    ksu_file_wrapper_init();
+     return 0;
+ }
+ 
+ void __exit kernelsu_exit(void)
+ {
+-    // Phase 1: Stop all hooks first to prevent new callbacks
+-    ksu_syscall_hook_manager_exit();
+-
+     ksu_supercalls_exit();
+-
+-    if (!ksu_late_loaded) {
+-        ksu_ksud_exit();
+-        ksu_preinit_exit();
+-    }
++    ksu_ksud_exit();
+ 
+     // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
+     synchronize_rcu();
+diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
+--- a/kernel/hook/setuid_hook.c
++++ b/kernel/hook/setuid_hook.c
+@@ -11,6 +11,8 @@
+ #include <linux/types.h>
+ #include <linux/uaccess.h>
+ #include <linux/uidgid.h>
++#include <linux/susfs_def.h>
++#include "selinux/selinux.h"
+ 
+ #include "policy/allowlist.h"
+ #include "hook/setuid_hook.h"
+@@ -18,39 +20,137 @@
+ #include "manager/manager_identity.h"
+ #include "infra/seccomp_cache.h"
+ #include "supercall/supercall.h"
+-#include "hook/tp_marker.h"
+ #include "feature/kernel_umount.h"
+ #include "feature/mount_hide.h"
+ 
+-int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
++extern u32 susfs_zygote_sid;
++extern u32 susfs_zygote_next_sid;
++extern void disable_seccomp(void);
++extern struct work_struct susfs_extra_works;
++
++static inline void ksu_handle_extra_susfs_work(void)
+ {
+-    // we rely on the fact that zygote always call setresuid(3) with same uids
++    if (work_pending(&susfs_extra_works))
++        return;
+ 
+-    if (unlikely(is_uid_manager(new_uid))) {
+-        spin_lock_irq(&current->sighand->siglock);
+-        ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
+-        spin_unlock_irq(&current->sighand->siglock);
++    schedule_work(&susfs_extra_works);
++}
+ 
+-        ksu_mark_task(current, true);
++static int handle_zygote_setresuid(uid_t ruid) {
++    // Check if spawned process is isolated service first, and force to do umount if so
++    if (is_isolated_process(ruid)) {
++        susfs_set_current_proc_no_su();
++        susfs_set_current_proc_umounted();
++        goto do_umount;
++    }
++
++    // - Since ksu maanger app uid is excluded in allow_list_arr, so ksu_uid_should_umount(manager_uid)
++    //   will always return true, that's why we need to explicitly check if new_uid belongs to
++    //   ksu manager.
++    // - Disable seccomp restriction for KSU manager since running with "su" will disable seccomp anyway
++    if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(ruid))) {
++        disable_seccomp();
++        pr_info("install fd for manager: %d\n", ruid);
+         ksu_install_fd();
+         return 0;
+     }
+ 
+-    if (ksu_is_allow_uid_for_current(new_uid)) {
+-        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
+-            spin_lock_irq(&current->sighand->siglock);
+-            ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
+-            spin_unlock_irq(&current->sighand->siglock);
+-        }
+-        ksu_mark_task(current, true);
+-    } else {
+-        ksu_unmark_current();
++    // - Check if spawned process is normal user app and needs to be umounted
++    // - Now app_profile for webview_zygote is available in KernelSU manager
++    if (likely(is_appuid(ruid) && ksu_uid_should_umount(ruid))) {
++        susfs_set_current_proc_no_su();
++        susfs_set_current_proc_umounted();
++        goto do_umount;
+     }
+ 
+-    // Handle kernel umount
+-    ksu_handle_umount(old_uid, new_uid);
++    // Disable seccomp restriction for root allowed apps since running with "su" will disable seccomp anyway
++    if (ksu_is_allow_uid_for_current(ruid)) {
++        disable_seccomp();
++        return 0;
++    }
++
++    // Process not umounted but also root not allowed
++    susfs_set_current_proc_no_su();
++    return 0;
++
++do_umount:
++    {
++        // Handle kernel umount
++        ksu_handle_umount(current_uid().val, ruid);
++
++        // Handle extra susfs work
++        ksu_handle_extra_susfs_work();
++    }
+ 
+     return 0;
++}
++
++static int handle_zygote_next_setresuid(uid_t new_uid) {
++    // Check if spawned process is isolated service first, and force to do umount if so
++    if (is_isolated_process(new_uid)) {
++        susfs_set_current_proc_no_su();
++        susfs_set_current_proc_umounted();
++        susfs_set_current_proc_umounted_for_zygote_next();
++        goto do_susfs_work;
++    }
++
++    // - Since ksu maanger app uid is excluded in allow_list_arr, so ksu_uid_should_umount(manager_uid)
++    //   will always return true, that's why we need to explicitly check if new_uid belongs to
++    //   ksu manager.
++    // - Disable seccomp restriction for KSU manager since running with "su" will disable seccomp anyway
++    if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(new_uid))) {
++        disable_seccomp();
++        pr_info("install fd for manager: %d\n", new_uid);
++        ksu_install_fd();
++        return 0;
++    }
++
++    // Check if spawned process is normal user app and needs to be umounted
++    // Now app_profile for webview_zygote is available in KernelSU manager
++    if (likely(is_appuid(new_uid) && ksu_uid_should_umount(new_uid))) {
++        susfs_set_current_proc_no_su();
++        susfs_set_current_proc_umounted();
++        susfs_set_current_proc_umounted_for_zygote_next();
++        goto do_susfs_work;
++    }
++
++    // Disable seccomp restriction for root allowed apps since running with "su" will disable seccomp anyway
++    if (ksu_is_allow_uid_for_current(new_uid)) {
++        disable_seccomp();
++        return 0;
++    }
++
++    // Process not umounted but also root not allowed
++    susfs_set_current_proc_no_su();
++    return 0;
++
++do_susfs_work:
++    {
++        // Do not umount here as we are in init namespace now
++
++        // Handle extra susfs work
++        ksu_handle_extra_susfs_work();
++    }
++
++    return 0;
++}
++
++int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid)
++{
++    uid_t cur_uid = current_uid().val;
++
++    if (cur_uid != 0)
++        return 0;
++
++    // We only interest in process spwaned by zygote or zygote_next
++    if (susfs_is_sid_equal(current_cred(), susfs_zygote_sid))
++        return handle_zygote_setresuid(ruid);
++
++    if (susfs_is_sid_equal(current_cred(), susfs_zygote_next_sid))
++        return handle_zygote_next_setresuid(ruid);
++
++    return 0;
++
+ }
+ 
+ void __init ksu_setuid_hook_init(void)
+diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
+--- a/kernel/policy/app_profile.c
++++ b/kernel/policy/app_profile.c
+@@ -1,6 +1,3 @@
+-#include "hook/patch_memory.h"
+-#include "infra/symbol_resolver.h"
+-#include "linux/kallsyms.h"
+ #include <linux/capability.h>
+ #include <linux/cred.h>
+ #include <linux/sched.h>
+@@ -19,7 +16,6 @@
+ #include "klog.h" // IWYU pragma: keep
+ #include "selinux/selinux.h"
+ #include "infra/su_mount_ns.h"
+-#include "hook/tp_marker.h"
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+ static struct group_info root_groups = { .usage = REFCOUNT_INIT(2) };
+@@ -68,18 +64,7 @@
+ 
+ void seccomp_filter_release(struct task_struct *tsk);
+ 
+-// https://cs.android.com/android/_/android/kernel/common/+/5346453405bf12d7ed6003f45dd47b71744fe1be
+-// Some 15-6.6 kernel have this backport while others don't have, e.g. Pixel 10
+-// See also:
+-// https://github.com/tiann/KernelSU/issues/3629
+-#define NEED_BACKPORT_COMPAT                                                                                           \
+-    LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+-
+-#if NEED_BACKPORT_COMPAT
+-static bool has_call_to_spin_lock = false;
+-#endif
+-
+-static void disable_seccomp(void)
++void disable_seccomp(void)
+ {
+     struct task_struct *fake;
+ 
+@@ -106,15 +91,9 @@
+     atomic_set(&current->seccomp.filter_count, 0);
+     spin_unlock_irq(&current->sighand->siglock);
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+     // https://github.com/torvalds/linux/commit/bfafe5efa9754ebc991750da0bcca2a6694f3ed3#diff-45eb79a57536d8eccfc1436932f093eb5c0b60d9361c39edb46581ad313e8987R576-R577
+     fake->flags |= PF_EXITING;
+-#elif NEED_BACKPORT_COMPAT
+-    if (has_call_to_spin_lock) {
+-        fake->flags |= PF_EXITING;
+-    } else {
+-        fake->sighand = NULL;
+-    }
+ #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+     // https://github.com/torvalds/linux/commit/0d8315dddd2899f519fe1ca3d4d5cdaf44ea421e#diff-45eb79a57536d8eccfc1436932f093eb5c0b60d9361c39edb46581ad313e8987R556-R558
+     fake->sighand = NULL;
+@@ -128,8 +107,6 @@
+ {
+     int ret = 0;
+     struct cred *cred;
+-    struct task_struct *p = current;
+-    struct task_struct *t;
+     struct root_profile *profile = NULL;
+     struct user_struct *new_user;
+ 
+@@ -137,11 +114,6 @@
+     if (!cred) {
+         pr_warn("prepare_creds failed!\n");
+         return -ENOMEM;
+-    }
+-
+-    if (cred->euid.val == 0) {
+-        pr_warn("Already root, don't escape!\n");
+-        goto out_abort_creds;
+     }
+ 
+     if (test_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT)) {
+@@ -193,7 +165,11 @@
+     }
+ #endif
+ 
+-    memcpy(&cred->cap_effective, &profile->capabilities.effective, sizeof(cred->cap_effective));
++    // setup capabilities
++    // we need CAP_DAC_READ_SEARCH becuase `/data/adb/ksud` is not accessible for non root process
++    // we add it here but don't add it to cap_inhertiable, it would be dropped automaticly after exec!
++    u64 cap_for_ksud = profile->capabilities.effective | CAP_DAC_READ_SEARCH;
++    memcpy(&cred->cap_effective, &cap_for_ksud, sizeof(cred->cap_effective));
+     memcpy(&cred->cap_permitted, &profile->capabilities.effective, sizeof(cred->cap_permitted));
+     memcpy(&cred->cap_bset, &profile->capabilities.effective, sizeof(cred->cap_bset));
+     if (profile->uid != 0) {
+@@ -206,17 +182,12 @@
+ 
+     commit_creds(cred);
+ 
+-    disable_seccomp();
++    if (likely(test_thread_flag(TIF_SECCOMP)))
++        disable_seccomp();
+ 
+     if (profile->flags & FLAG_KSU_NO_NEW_PRIVS) {
+         set_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
+     }
+-
+-    rcu_read_lock();
+-    for_each_thread (p, t) {
+-        ksu_mark_task(t, true);
+-    }
+-    rcu_read_unlock();
+ 
+     setup_mount_ns(profile->namespaces);
+     ksu_put_root_profile(profile);
+@@ -229,31 +200,16 @@
+     return ret;
+ }
+ 
+-void escape_to_root_for_init(void)
++int escape_to_root_for_init(void)
+ {
+     struct cred *cred = prepare_creds();
+     if (!cred) {
+         pr_err("Failed to prepare init's creds!\n");
+-        return;
++        return -EINVAL;
+     }
+ 
+     setup_selinux(KERNEL_SU_CONTEXT, cred);
+     commit_creds(cred);
+-}
+-
+-void __init ksu_app_profile_init(void)
+-{
+-#if NEED_BACKPORT_COMPAT
+-    unsigned long size = 0;
+-    int ret;
+-    void *raw_spin_lock_irq_sym = find_kernel_symbol_exact("_raw_spin_lock_irq");
+-    void *seccomp_filter_release_sym = find_kernel_symbol_exact("seccomp_filter_release");
+-    ret = kallsyms_lookup_size_offset(seccomp_filter_release_sym, &size, NULL);
+-    if (!ret || !size) {
+-        pr_err("failed to get size of seccomp_filter_release: %d, use 128\n", ret);
+-        size = 128;
+-    }
+-    has_call_to_spin_lock = scan_call_to(seccomp_filter_release_sym, size, raw_spin_lock_irq_sym) != NULL;
+-    pr_info("seccomp_filter_release has_call_to_spin_lock = %d\n", has_call_to_spin_lock);
+-#endif
+-}
++
++    return 0;
++}
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -9,6 +9,8 @@
+ #include <linux/uaccess.h>
+ #include <linux/version.h>
+ #include <linux/thread_info.h>
++#include <linux/namei.h>
++#include <linux/susfs.h>
+ #include "uapi/supercall.h"
+ #include "supercall/internal.h"
+ #include "arch.h" // IWYU pragma: keep
+@@ -22,7 +24,6 @@
+ #include "extension/dynamic_manager.h"
+ #include "selinux/selinux.h"
+ #include "infra/file_wrapper.h"
+-#include "hook/tp_marker.h"
+ #include "policy/app_profile.h"
+ #include "policy/uid_policy.h"
+ #include "sulog/event.h"
+@@ -92,16 +93,10 @@
+ 
+ #ifdef MODULE
+     cmd.flags |= KSU_GET_INFO_FLAG_LKM;
+-    if (ksu_bundled) {
+-        cmd.flags |= KSU_GET_INFO_FLAG_BUNDLED;
+-    }
+ #endif
+ 
+     if (is_manager()) {
+         cmd.flags |= KSU_GET_INFO_FLAG_MANAGER;
+-    }
+-    if (ksu_late_loaded) {
+-        cmd.flags |= KSU_GET_INFO_FLAG_LATE_LOAD;
+     }
+ #if KSU_IS_PR_BUILD
+     cmd.flags |= KSU_GET_INFO_FLAG_PR_BUILD;
+@@ -135,12 +130,8 @@
+         services_started = false;
+         if (!post_fs_data_lock) {
+             post_fs_data_lock = true;
+-            if (ksu_late_loaded) {
+-                pr_info("post-fs-data skipped (late load)\n");
+-            } else {
+-                pr_info("post-fs-data triggered\n");
+-                on_post_fs_data();
+-            }
++            pr_info("post-fs-data triggered\n");
++            on_post_fs_data();
+         }
+         break;
+     }
+@@ -148,12 +139,11 @@
+         static bool boot_complete_lock = false;
+         if (!boot_complete_lock) {
+             boot_complete_lock = true;
+-            if (ksu_late_loaded) {
+-                pr_info("boot_complete skipped (late load)\n");
+-            } else {
+-                pr_info("boot_complete triggered\n");
+-                on_boot_completed();
+-            }
++            pr_info("boot_complete triggered\n");
++            on_boot_completed();
++#ifdef CONFIG_KSU_SUSFS
++            susfs_start_sdcard_monitor_fn();
++#endif
+         }
+         break;
+     }
+@@ -425,7 +415,6 @@
+     ret = ksu_set_app_profile(&cmd.profile);
+     if (!ret) {
+         ksu_persistent_allow_list();
+-        ksu_mark_running_process();
+     }
+     return ret;
+ }
+@@ -508,49 +497,32 @@
+     }
+ 
+     switch (cmd.operation) {
+-    case KSU_MARK_GET: {
+-        // Get task mark status
+-        ret = ksu_get_task_mark(cmd.pid);
+-        if (ret < 0) {
+-            pr_err("manage_mark: get failed for pid %d: %d\n", cmd.pid, ret);
+-            return ret;
+-        }
+-        cmd.result = (u32)ret;
+-        break;
+-    }
+-    case KSU_MARK_MARK: {
+-        if (cmd.pid == 0) {
+-            ksu_mark_all_process();
+-        } else {
+-            ret = ksu_set_task_mark(cmd.pid, true);
+-            if (ret < 0) {
+-                pr_err("manage_mark: set_mark failed for pid %d: %d\n", cmd.pid, ret);
++        case KSU_MARK_GET: {
++            if (susfs_is_current_proc_no_su()) {
++                ret = 0; // SYSCALL_TRACEPOINT is NOT flagged
++            } else {
++                ret = 1; // SYSCALL_TRACEPOINT is flagged
++            }
++            cmd.result = (u32)ret;
++            break;
++        }
++        case KSU_MARK_MARK: {
++            if (cmd.pid != 0)
+                 return ret;
+-            }
+-        }
+-        break;
+-    }
+-    case KSU_MARK_UNMARK: {
+-        if (cmd.pid == 0) {
+-            ksu_unmark_all_process();
+-        } else {
+-            ret = ksu_set_task_mark(cmd.pid, false);
+-            if (ret < 0) {
+-                pr_err("manage_mark: set_unmark failed for pid %d: %d\n", cmd.pid, ret);
++            break;
++        }
++        case KSU_MARK_UNMARK: {
++            if (cmd.pid != 0)
+                 return ret;
+-            }
+-        }
+-        break;
+-    }
+-    case KSU_MARK_REFRESH: {
+-        ksu_mark_running_process();
+-        pr_info("manage_mark: refreshed running processes\n");
+-        break;
+-    }
+-    default: {
+-        pr_err("manage_mark: invalid operation %u\n", cmd.operation);
+-        return -EINVAL;
+-    }
++            break;
++        }
++        case KSU_MARK_REFRESH: {
++            break;
++        }
++        default: {
++            pr_err("manage_mark: invalid operation %u\n", cmd.operation);
++            return -EINVAL;
++        }
+     }
+     if (copy_to_user(arg, &cmd, sizeof(cmd))) {
+         pr_err("manage_mark: copy_to_user failed\n");
+@@ -558,6 +530,201 @@
+     }
+ 
+     return 0;
++}
++
++struct ksu_susfs_current_path {
++    char target_pathname[SUSFS_MAX_LEN_PATHNAME];
++    int err;
++};
++
++struct ksu_susfs_legacy_path {
++    unsigned long target_ino;
++    char target_pathname[SUSFS_MAX_LEN_PATHNAME];
++    unsigned int i_uid;
++    int err;
++};
++
++static int ksu_susfs_dispatch_path_compat(void __user **arg, bool loop)
++{
++    struct ksu_susfs_legacy_path legacy = { 0 };
++    struct ksu_susfs_current_path v2_path = { 0 };
++    char current_first = 0;
++    char legacy_first = 0;
++
++    if (get_user(current_first, (char __user *)*arg))
++        return -EFAULT;
++    if (current_first == '/')
++        goto dispatch_current;
++    if (get_user(legacy_first,
++                 (char __user *)*arg + sizeof(legacy.target_ino)))
++        return -EFAULT;
++    if (legacy_first != '/')
++        goto dispatch_current;
++
++    if (copy_from_user(&legacy, *arg, sizeof(legacy)))
++        return -EFAULT;
++    strscpy(v2_path.target_pathname, legacy.target_pathname,
++            sizeof(v2_path.target_pathname));
++    v2_path.err = legacy.err;
++    if (copy_to_user(*arg, &v2_path, sizeof(v2_path)))
++        return -EFAULT;
++
++    if (loop)
++        susfs_add_sus_path_loop(arg);
++    else
++        susfs_add_sus_path(arg);
++
++    if (copy_from_user(&v2_path, *arg, sizeof(v2_path)))
++        legacy.err = -EFAULT;
++    else
++        legacy.err = v2_path.err;
++    if (copy_to_user(*arg, &legacy, sizeof(legacy)))
++        return -EFAULT;
++    return 0;
++
++dispatch_current:
++    if (loop)
++        susfs_add_sus_path_loop(arg);
++    else
++        susfs_add_sus_path(arg);
++    return 0;
++}
++
++struct ksu_susfs_compat_external_dir {
++    char target_pathname[SUSFS_MAX_LEN_PATHNAME];
++    bool is_inited;
++    int cmd;
++    int err;
++};
++
++static int ksu_susfs_ack_deprecated_external_dir(void __user **arg,
++                                                  unsigned int cmd)
++{
++    struct ksu_susfs_compat_external_dir info = { 0 };
++
++    if (copy_from_user(&info, *arg, sizeof(info)))
++        return -EFAULT;
++    if (info.cmd != (int)cmd)
++        return -EINVAL;
++
++    info.err = 0;
++    if (copy_to_user(
++            &((struct ksu_susfs_compat_external_dir __user *)*arg)->err,
++            &info.err, sizeof(info.err)))
++        return -EFAULT;
++    return 0;
++}
++
++int ksu_handle_susfs_cmd(unsigned int cmd, void __user **arg)
++{
++    switch (cmd) {
++#ifdef CONFIG_KSU_SUSFS_SUS_PATH
++    case CMD_SUSFS_ADD_SUS_PATH: {
++        return ksu_susfs_dispatch_path_compat(arg, false);
++    }
++    case CMD_SUSFS_SET_ANDROID_DATA_ROOT_PATH:
++        return ksu_susfs_ack_deprecated_external_dir(arg, cmd);
++    case CMD_SUSFS_SET_SDCARD_ROOT_PATH:
++        return ksu_susfs_ack_deprecated_external_dir(arg, cmd);
++    case CMD_SUSFS_ADD_SUS_PATH_LOOP: {
++        return ksu_susfs_dispatch_path_compat(arg, true);
++    }
++    case CMD_SUSFS_SET_SUS_PATH_UID_FILTER: {
++        susfs_set_sus_path_uid_filter(arg);
++        return 0;
++    }
++#endif //#ifdef CONFIG_KSU_SUSFS_SUS_PATH
++#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++    case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS: {
++        susfs_set_hide_sus_mnts_for_non_su_procs(arg);
++        return 0;
++    }
++#endif //#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
++    case CMD_SUSFS_ADD_SUS_KSTAT: {
++        susfs_add_sus_kstat(arg);
++        return 0;
++    }
++    case CMD_SUSFS_UPDATE_SUS_KSTAT: {
++        susfs_update_sus_kstat(arg);
++        return 0;
++    }
++    case CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY: {
++        susfs_add_sus_kstat(arg);
++        return 0;
++    }
++#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT_REDIRECT
++    case CMD_SUSFS_ADD_SUS_KSTAT_REDIRECT: {
++        susfs_add_sus_kstat_redirect(arg);
++        return 0;
++    }
++#endif // CONFIG_KSU_SUSFS_SUS_KSTAT_REDIRECT
++#endif //#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
++#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
++    case CMD_SUSFS_SET_UNAME: {
++        susfs_set_uname(arg);
++        return 0;
++    }
++#endif //#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
++#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
++    case CMD_SUSFS_ENABLE_LOG: {
++        susfs_enable_log(arg);
++        return 0;
++    }
++#endif //#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
++    case CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG: {
++        susfs_set_cmdline_or_bootconfig(arg);
++        return 0;
++    }
++#endif //#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
++#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
++    case CMD_SUSFS_ADD_OPEN_REDIRECT: {
++        susfs_add_open_redirect(arg);
++        return 0;
++    }
++#endif //#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
++#ifdef CONFIG_KSU_SUSFS_SUS_MAP
++    case CMD_SUSFS_ADD_SUS_MAP: {
++        susfs_add_sus_map(arg);
++        return 0;
++    }
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
++    case CMD_SUSFS_SET_PRIORITY_UID_FILTER: {
++        susfs_set_priority_uid_filter(arg);
++        return 0;
++    }
++#endif
++    case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING: {
++        susfs_set_avc_log_spoofing(arg);
++        return 0;
++    }
++    case CMD_SUSFS_SHOW_ENABLED_FEATURES: {
++        susfs_get_enabled_features(arg);
++        return 0;
++    }
++    case CMD_SUSFS_SHOW_VARIANT: {
++        susfs_show_variant(arg);
++        return 0;
++    }
++    case CMD_SUSFS_SHOW_VERSION: {
++        susfs_show_version(arg);
++        return 0;
++    }
++    }
++    return 0;
++}
++
++int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)
++{
++    if (magic1 != KSU_INSTALL_MAGIC1)
++        return -EINVAL;
++    if (magic2 == SUSFS_MAGIC && current_uid().val == 0)
++        return ksu_handle_susfs_cmd(cmd, arg);
++    if (magic2 == KSU_INSTALL_MAGIC2)
++        return ksu_supercall_reboot_handler(arg);
++    return -EINVAL;
+ }
+ 
+ static int do_nuke_ext4_sysfs(void __user *arg)
+@@ -769,7 +936,7 @@
+ static int do_get_hook_type(void __user *arg)
+ {
+     struct ksu_hook_type_cmd cmd = { 0 };
+-    const char *type = "Tracepoint Syscall Redirect";
++    const char *type = "Manual SUSFS Hooks";
+ 
+     strscpy(cmd.hook_type, type, sizeof(cmd.hook_type));
+ 
