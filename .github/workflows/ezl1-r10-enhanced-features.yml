@@ -18,7 +18,7 @@ jobs:
   source-preflight:
     name: Port reference enhanced SUSFS and ZeroMount source against immutable EZL1 candidate
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 60
     env:
       NOVA_PIN: 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
       SUSFS_PIN: a660a45bb3c41394d62a91b505e003f0ee6c59f5
@@ -301,11 +301,81 @@ jobs:
           patch -d "$common" -p1 --batch --forward -F0 --no-backup-if-mismatch < "$work/zeromount-filtered.patch"
           python3 "$helpers/apply-enhanced-susfs-vfs.py" zeromount "$common" "$p"
           bash "$helpers/verify-zeromount-susfs-source.sh" "$common" "$nova" 2>&1 | tee "$report/zeromount-source-test.log"
+          # Trim a single legacy extra end-of-file blank line, not code.
+          python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); p.write_text(p.read_text().rstrip("\n")+"\n")' "$common/fs/zeromount.c"
           git -C "$common" add -N fs include/linux kernel security/selinux
           git -C "$common" diff --check
           git -C "$common" diff --binary > "$report/enhanced-feature-kernel.patch"
           git -C "$nova" diff --binary > "$report/enhanced-feature-nova-cumulative.patch"
           printf '0\n' > "$report/enhanced-feature-source-exit.txt"
+      - name: Apply exact tested Gunyah adaptive and reclaim patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          common="$RUNNER_TEMP/r10-sources/common"
+          report="$RUNNER_TEMP/r10-report"
+          patch="$GITHUB_WORKSPACE/features/r10/gunyah-ezl1.patch"
+          echo "ce675b3066bffc47e8bc7d416719ab740796867535687be82ede6a58ec7b234f  $patch" | sha256sum --check
+          git -C "$common" apply --check "$patch"
+          git -C "$common" apply "$patch"
+          printf '0\n' > "$report/gunyah-apply-exit.txt"
+      - name: Compile enhanced SUSFS, ZeroMount and Gunyah source objects
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          profile="$GITHUB_WORKSPACE/profile"
+          common="$work/common"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libelf-dev libssl-dev flex bison bc dwarves
+          fetch_tools() {
+            local url=$1 destination=$2
+            mkdir -p "$destination"
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 600 "$url" | tar -xz -C "$destination"
+          }
+          fetch_tools "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/382db94fa9597402b69e252c36bf9902cc283b82/clang-r487747c.tar.gz" "$work/clang"
+          fetch_tools "https://android.googlesource.com/kernel/prebuilts/build-tools/+archive/e905be252a53d20c52bd9e59df3ff8fdd46b9eab/linux-x86.tar.gz" "$work/kernel-tools"
+          export PATH="$work/clang/bin:$work/kernel-tools/bin:$PATH"
+          mkdir -p "$work/build"
+          cp "$profile/kernel.config" "$work/build/.config"
+          cp "$profile/abi_symbollist.raw" "$work/build/abi_symbollist.raw"
+          grep -qx gh_rm_get_vmid "$work/build/abi_symbollist.raw" || printf 'gh_rm_get_vmid\n' >> "$work/build/abi_symbollist.raw"
+          LC_ALL=C sort -u "$work/build/abi_symbollist.raw" -o "$work/build/abi_symbollist.raw"
+          for opt in ZEROMOUNT KSU_SUSFS_SUS_KSTAT_REDIRECT KSU_SUSFS_UNICODE_FILTER KSU_SUSFS_HIDDEN_NAME KPM KSU_SUSFS KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP; do
+            "$common/scripts/config" --file "$work/build/.config" --enable "$opt"
+          done
+          args=(-C "$common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE")
+          make "${args[@]}" olddefconfig 2>&1 | tee "$report/probe-config.log"
+          cp "$work/build/.config" "$report/probe.config"
+          for opt in ZEROMOUNT KSU_SUSFS_SUS_KSTAT_REDIRECT KSU_SUSFS_UNICODE_FILTER KSU_SUSFS_HIDDEN_NAME KSU KPM KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_OPEN_REDIRECT KDP KDP_NS KDP_CRED RKP ARM64_PTR_AUTH ARM64_PTR_AUTH_KERNEL MODVERSIONS SECURITY_SELINUX SECURITY_DEFEX; do
+            grep -Fx "CONFIG_$opt=y" "$work/build/.config"
+          done
+          rc=0
+          make "${args[@]}" -j"$(nproc)" prepare 2>&1 | tee "$report/probe-prepare.log" || rc=$?
+          printf '%s\n' "$rc" > "$report/probe-prepare-exit.txt"
+          test "$rc" = 0
+          # A directory-only driver build does not traverse security/selinux/
+          # first, unlike a full kernel build. Generate the two real policy
+          # headers with Samsung's own host generator, not static placeholders.
+          make "${args[@]}" -j"$(nproc)" scripts/selinux/genheaders/ 2>&1 | tee "$report/probe-selinux-genheaders.log"
+          mkdir -p "$work/build/security/selinux"
+          "$work/build/scripts/selinux/genheaders/genheaders" \
+            "$work/build/security/selinux/flask.h" \
+            "$work/build/security/selinux/av_permissions.h"
+          test -s "$work/build/security/selinux/flask.h"
+          test -s "$work/build/security/selinux/av_permissions.h"
+          (cd "$work/build/security/selinux" && sha256sum flask.h av_permissions.h) > "$report/probe-selinux-headers.sha256"
+          rc=0
+          make "${args[@]}" -k -j"$(nproc)" fs/exec.o fs/namei.o fs/namespace.o fs/proc/base.o fs/read_write.o fs/susfs.o fs/open.o fs/stat.o fs/statfs.o fs/d_path.o fs/readdir.o fs/xattr.o fs/zeromount.o drivers/virt/gunyah/ 2>&1 | tee "$report/probe-compile.log" || rc=$?
+          printf '%s\n' "$rc" > "$report/probe-compile-exit.txt"
+          # Compile the actual Nova driver as well, including KPM. Preserve
+          # both independent exit codes for the next native-runtime port.
+          krc=0
+          make "${args[@]}" -k -j"$(nproc)" drivers/kernelsu/ 2>&1 | tee "$report/probe-nova-kpm-compile.log" || krc=$?
+          printf '%s\n' "$krc" > "$report/probe-nova-kpm-exit.txt"
+          test "$rc" = 0 && test "$krc" = 0
+          test "$rc" = 0 && test "$krc" = 0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
