@@ -10,6 +10,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: ezl1-r10-native-build-${{ github.ref }}
   cancel-in-progress: false
@@ -239,7 +240,17 @@ jobs:
             LC_ALL=C sort "$work/build/Module.symvers" | sha256sum > "$report/native-symvers.sha256"
           fi
           exit "$rc"
-      - name: Fail closed while source or full feature parity is unproven
+      - name: Compare linked candidate against pinned R9 EZL1 module ABI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17600142482/zip" > "$work/r9-reference.zip"
+          python3 "$GITHUB_WORKSPACE/features/r10/verify-r9-abi.py" "$work/r9-reference.zip" "$work/build/Module.symvers" "$report/r9-abi-regression.json"
+      - name: Report diagnostic result separately from blocked release eligibility
         if: always()
         shell: bash
         run: |
@@ -259,11 +270,15 @@ jobs:
           d["native_source_assembled"] = (r/"native-source-assembled-exit.txt").is_file()
           d["native_image_link_completed"] = (r/"native-image-build-exit.txt").is_file() and (r/"native-image-build-exit.txt").read_text().strip() == "0"
           d["source_fetch_checked"] = (r/"source-pins.txt").is_file()
-          d["release_decision"] = "BLOCKED: native Nova runtime integration, complete feature parity, full Image compilation, KPM ABI and stock DLKM audit still required"
+          abi=r/"r9-abi-regression.json"
+          d["r9_abi_regression_passed"] = abi.is_file() and json.loads(abi.read_text())["r9_regression_passed"]
+          d["release_decision"] = "BLOCKED: complete feature parity, KPM image integration, independent stock DLKM audit and device boot validation still required"
+          d["flashable"] = False
           (r/"preflight.json").write_text(json.dumps(d,indent=2)+"\n")
           print(json.dumps(d,indent=2))
           print("No kernel or AnyKernel3 archive may be released from this diagnostic workflow.")
-          raise SystemExit(1)
+          if not all(d[k] for k in ("native_source_assembled","affected_object_compile_passed","nova_kpm_driver_compile_passed","native_image_link_completed","r9_abi_regression_passed")):
+              raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
