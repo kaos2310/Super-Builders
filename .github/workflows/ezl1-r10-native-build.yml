@@ -146,22 +146,21 @@ jobs:
           python3 "$GITHUB_WORKSPACE/ports/r10/native-boot.py" "$common" "$nova" "$profile" "$work/susfs-port.patch"
           git -C "$common" apply --reverse --check "$work/susfs-manual-selinux.reverse.patch"
           git -C "$common" apply --reverse "$work/susfs-manual-selinux.reverse.patch"
-          # The native Nova SELinux implementation remains from the exact
-          # 35204 source. Do not retain duplicate manual type-list helpers.
+          # Keep the exact upstream SUSFS implementation intact. The SELinux
+          # services/avc code still refers to these APIs, and the original
+          # block also contains the paired credential save/restore helpers.
           python3 - "$common" "$nova" <<'PY'
           from pathlib import Path
           import re, sys
           common,nova=map(Path,sys.argv[1:])
           p=common/"fs/susfs.c"
           s=p.read_text()
-          marker="static DEFINE_MUTEX(susfs_mutex_lock_sus_type);"
-          if marker in s:
-              assert s.count(marker)==1
-              a=s.index(marker)
-              if s[:a].endswith("/* selinux hide */\n"):
-                  a-=len("/* selinux hide */\n")
-              b=s.index("/* sus_path */",a)
-              p.write_text(s[:a]+s[b:])
+          for declaration in ("static struct cred *susfs_switch_to_ksu_domain(void)",
+                              "static void susfs_restore_creds(struct cred *orig_cred)",
+                              "bool susfs_is_sus_type_rcu(u32 type_value)",
+                              "void susfs_spoof_avd_allowed_rcu("):
+              assert s.count(declaration)==1, declaration
+          print("Preserved all four upstream SUSFS credential and services API definitions")
           p=nova/"kernel/Kbuild"
           s=p.read_text()
           for name,value in (("VERSION_BASE","30000"),("VERSION_OFFSET","996")):
