@@ -48,8 +48,10 @@
 #include <linux/uaccess.h>
 
 #include "extension.h"
+#ifdef CONFIG_KPM
 #include "kpm/kpm.h"
 #include "kpm/bridge.h"
+#endif
 
 #include "klog.h" // IWYU pragma: keep
 
