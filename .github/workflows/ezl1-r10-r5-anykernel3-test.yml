@@ -1,0 +1,149 @@
+name: R10 R5 KPM physical-memory ABI AnyKernel3 TEST ZIP
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-r5-anykernel3-test.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Verify the exact successful corrected kernel, KPM and stock artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-final-audit"; mkdir -p "$work/report"
+          python3 - "$work" <<'PY'
+          import hashlib,json,os,shutil,subprocess,sys,zipfile
+          from pathlib import Path,PurePosixPath
+          root=Path(sys.argv[1]);repo=os.environ['GITHUB_REPOSITORY']
+          def api(path):return json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/{path}']))
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def get(run_id,commit,artifact_id,name,digest,file):
+              r=api(f'actions/runs/{run_id}')
+              assert r['conclusion']=='success' and r['status']=='completed' and r['head_sha']==commit
+              assert r['head_branch']=='codex/ezl1-nova35204-susfs240-full-r10'
+              a=api(f'actions/artifacts/{artifact_id}')
+              assert a['name']==name and a['workflow_run']['id']==run_id and a['workflow_run']['head_sha']==commit
+              assert not a['expired'] and a['digest']=='sha256:'+digest
+              with file.open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/actions/artifacts/{artifact_id}/zip'],check=True,stdout=f)
+              assert sha(file)==digest
+          run=51228746590; head='747f0857222a4400ca6130a256abe12446c422ef'
+          get(run,head,17619942035,'R10-RAW-LINKED-IMAGE-FOR-VERIFICATION-NOT-FLASHABLE','3d9a55bdd0643351f32a11c7722603c5c36604a2ddcb2fd670ab96881e267dfe',root/'linked.zip')
+          get(51353662464,'58a8d85d31166524c75066f7bf882e7956d3f22c',17672220589,'R10-R5-RAW-KPM-PHYS-ABI-VERIFIED-NOT-FLASHABLE','32dc55f60589780d7d6014facc7ebaae5cd1dbd08bba1b40cbe852cfe3886600',root/'kpm.zip')
+          get(51225157508,'bbf7985568292ec52567618a0fdcec31d4c15c3b',17619001426,'EZL1-original-stock-modules','6b2e1cad868b026a5b63ce2aefff5ddf7872bdda3cc8d0f147933863899c49db',root/'stock.zip')
+          def export(z,name,dst):
+              matches=[i for i in z.infolist() if PurePosixPath(i.filename).name==name and not i.is_dir()]
+              assert len(matches)==1,name
+              with z.open(matches[0]) as src,dst.open('wb') as dstfile:shutil.copyfileobj(src,dstfile)
+          with zipfile.ZipFile(root/'linked.zip') as z:
+              export(z,'Image',root/'Original.Image')
+              export(z,'Module.symvers',root/'Module.symvers')
+          with zipfile.ZipFile(root/'kpm.zip') as z:
+              for n,d in [('Image','Patched.Image'),('R10-KPM-IMAGE-AUDIT.json','KPM.json'),('r9-abi-regression.json','R9.json'),('EZL1-STOCK-ABI.json','Previous-Stock.json'),('R10-ZEROMOUNT-STABILITY.json','Stability.json'),('R5-KPM-MEMBLOCK-ABI.json','R5-ABI.json')]:
+                  export(z,n,root/d)
+          k=json.loads((root/'KPM.json').read_text())
+          assert k['linked_input_run_id']==run and k['linked_input_artifact_id']==17619942035
+          assert k['original_sha256']==sha(root/'Original.Image') and k['patched_sha256']==sha(root/'Patched.Image')
+          assert k['patched_sha256']=='31e5b50cf0c260a0fddc7bfd8c51c8b6b6c933d139e75bcca62aa10b49080e27'
+          r5=json.loads((root/'R5-ABI.json').read_text())
+          assert r5['r5_physical_api_selection_confirmed'] and r5['physical_api_offset']==0x3471d4
+          assert r5['r5_image_sha256']==k['patched_sha256'] and r5['patch_sha256']=='d70eabcc6762c1e93606c1dd85d023139e6d80e3208affccf01a49588311f309'
+          assert r5['runtime_boot_tested'] is False and r5['bootloop_root_cause_proven'] is False
+          with zipfile.ZipFile(root/'stock.zip') as z:
+              export(z,'stock-provenance.json',root/'stock-provenance.json')
+              for item in z.infolist():
+                  p=PurePosixPath(item.filename)
+                  if item.is_dir() or p.name=='stock-provenance.json':continue
+                  assert not p.is_absolute() and '..' not in p.parts and (item.external_attr>>16)&0o170000!=0o120000
+                  assert 'modules' in p.parts
+                  target=root/'modules'/Path(*p.parts[p.parts.index('modules')+1:])
+                  assert not target.exists()
+                  target.parent.mkdir(parents=True,exist_ok=True)
+                  with z.open(item) as src,target.open('wb') as dst:shutil.copyfileobj(src,dst)
+          PY
+      - name: Recompute Stock ABI and hash-bind the honest source review
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-final-audit";rel="$GITHUB_WORKSPACE/features/r10/release"
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update -qq
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends zstd
+          fi
+          zstd --version
+          python3 "$rel/verify-stock-abi.py" --modules "$work/modules" --provenance "$work/stock-provenance.json" --symvers "$work/Module.symvers" --output "$work/EZL1-STOCK-ABI.json"
+          python3 - "$work" <<'PY'
+          import hashlib,json,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]);out=root/'report'
+          def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+          src=json.loads((root/'Stability.json').read_text())
+          assert src['stability_source_checks_passed'] is True and src['legacy_compat_directory_parity_passed'] is False
+          assert json.loads((root/'EZL1-STOCK-ABI.json').read_text())==json.loads((root/'Previous-Stock.json').read_text())
+          review={'firmware':'S928BXXS6EZL1','nova_pin':'0635e35c6e6348f3be3502b1cadc56dfa9684ba5','susfs_pin':'a660a45bb3c41394d62a91b505e003f0ee6c59f5','image_sha256':sha(root/'Patched.Image'),'kpm_audit_sha256':sha(root/'KPM.json'),'stock_audit_sha256':sha(root/'EZL1-STOCK-ABI.json'),'zeromount_legacy_abi_validated':False,'zeromount_validation_evidence':None,'pac_changes':[],'scope_decision_pending':False,'authorized_scope':'kernel-only test without unverified old LKM','device_boot_tested':False}
+          (root/'review.json').write_text(json.dumps(review,indent=2)+'\n')
+          for n in ('KPM.json','R9.json','Stability.json','EZL1-STOCK-ABI.json','review.json','R5-ABI.json'):(out/n).write_bytes((root/n).read_bytes())
+          PY
+      - name: Verify AnyKernel3 template and exact build evidence without creating a flash ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-final-audit";rel="$GITHUB_WORKSPACE/features/r10/release";ak="$RUNNER_TEMP/AnyKernel3"
+          git init -q "$ak"
+          git -C "$ak" fetch --no-tags --depth=1 https://github.com/WildKernels/AnyKernel3.git e1e9dce98430c5c6f231f7094a8c7f4ecaf50948
+          git -C "$ak" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$ak" rev-parse HEAD)" = e1e9dce98430c5c6f231f7094a8c7f4ecaf50948
+          bash -n "$rel/anykernel.sh"
+          python3 "$rel/test-orangefox-guard.py" "$rel/anykernel.sh" | tee "$work/report/ORANGEFOX-GUARD-TESTS.json"
+          cp "$rel/byh4-adb-preflight.json" "$work/report/BYH4-ADB-PREFLIGHT.json"
+          cp "$rel/r4-bootloop-diagnostic.json" "$work/report/R4-BOOTLOOP-DIAGNOSTIC.json"
+          python3 "$rel/test-stock-cmdline.py" "$rel/anykernel.sh" | tee "$work/report/R4-STOCK-CMDLINE-TESTS.json"
+          python3 "$rel/package-anykernel.py" --template "$ak" --manifest "$rel/anykernel-template-sha256.json" --script "$rel/anykernel.sh" --original "$work/Original.Image" --patched "$work/Patched.Image" --kpm "$work/KPM.json" --r9 "$work/R9.json" --stock "$work/EZL1-STOCK-ABI.json" --symvers "$work/Module.symvers" --review "$work/review.json" --audit-only | tee "$work/report/ANYKERNEL3-PREFLIGHT.json"
+          python3 - "$work/report/ANYKERNEL3-PREFLIGHT.json" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]))
+          assert r['stock_abi_passed'] and r['r9_regression_passed'] and r['kpm_static_review_passed']
+          assert r['full_release_ready'] is False and r['zip_created'] is False
+          PY
+      - name: Create the explicitly authorized kernel-only test ZIP without external modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-final-audit";rel="$GITHUB_WORKSPACE/features/r10/release";ak="$RUNNER_TEMP/AnyKernel3"
+          out="$RUNNER_TEMP/r10-test-output"
+          mkdir -p "$out"
+          zip="$out/R10-R5-6.1.162-SukiSU-Nova35204-SUSFS2.4.0-KPM-S928BXXS6EZL1-EUX-BYH4-AnyKernel3-KERNEL-TEST.zip"
+          python3 "$rel/package-anykernel-r5-test.py" --template "$ak" --manifest "$rel/anykernel-template-sha256.json" --script "$rel/anykernel.sh" --original "$work/Original.Image" --patched "$work/Patched.Image" --kpm "$work/KPM.json" --r9 "$work/R9.json" --stock "$work/EZL1-STOCK-ABI.json" --symvers "$work/Module.symvers" --review "$work/review.json" --stability "$work/Stability.json" --r5-abi "$work/R5-ABI.json" --output "$zip" | tee "$work/report/KERNEL-TEST-PACKAGING.json"
+          python3 "$rel/test-orangefox-guard.py" "$zip" | tee "$work/report/PACKAGED-ORANGEFOX-GUARD-TESTS.json"
+          python3 "$rel/test-stock-cmdline.py" "$zip" | tee "$work/report/PACKAGED-R4-STOCK-CMDLINE-TESTS.json"
+          unzip -t "$zip"
+          (cd "$out" && sha256sum -c "$(basename "$zip").sha256")
+      - name: Upload the exact flashable kernel-only TEST archive and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-R5-EZL1-BYH4-AnyKernel3-KERNEL-TEST
+          path: |
+            ${{ runner.temp }}/r10-test-output/*.zip
+            ${{ runner.temp }}/r10-test-output/*.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-R5-EZL1-BYH4-kernel-test-audit
+          path: ${{ runner.temp }}/r10-final-audit/report/
+          if-no-files-found: warn
+          retention-days: 30
