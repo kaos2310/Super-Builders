@@ -1,0 +1,62 @@
+name: R10 ZeroMount upstream native provenance (read-only)
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-zeromount-upstream-provenance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch published ZeroMount tag without executing its code or scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-zm-upstream"; mkdir -p "$work/report"
+          git init -q "$work/zeromount"
+          git -C "$work/zeromount" fetch --no-tags --depth=1 https://github.com/Enginex0/zeromount.git refs/tags/v2.0.216-dev
+          git -C "$work/zeromount" checkout -q --detach FETCH_HEAD
+          git -C "$work/zeromount" rev-parse HEAD | tee "$work/pin.txt"
+          git -C "$work/zeromount" ls-tree -r --name-only HEAD > "$work/tree.txt"
+      - name: Verify published release metadata and check native archive provenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-zm-upstream"
+          gh api 'repos/Enginex0/zeromount/releases/tags/v2.0.216-dev' > "$work/release.json"
+          python3 - "$work" <<'PY'
+          import hashlib,io,json,re,subprocess,sys,zipfile
+          from pathlib import Path,PurePosixPath
+          work=Path(sys.argv[1]);pin=(work/'pin.txt').read_text().strip();root=work/'zeromount'
+          r=json.loads((work/'release.json').read_text());assert r['tag_name']=='v2.0.216-dev'
+          source=[n for n in (work/'tree.txt').read_text().splitlines() if n.startswith('nuke_ext4_lkm/') and re.search(r'\.(?:c|h|S|rs)$|(?:Makefile|Kbuild)$',n)]
+          report={'upstream_repository':'https://github.com/Enginex0/zeromount','tag':r['tag_name'],'resolved_commit':pin,'upstream_native_source_files':source,'supplied_binary_sha256':'e7d506c573adcdacbf600059f89413f127dfbb8441eb72680ce698d08bc4ff0d','release_assets_checked':[],'matching_published_binary':False,'native_lkm_rebuilt':False,'stock_crc_compatible_proven':False,'source_executed':False}
+          for a in r.get('assets',[]):
+              n=a['name'];u=a['browser_download_url']
+              if not n.lower().endswith('.zip') or a['size']>130000000:continue
+              assert u.startswith('https://github.com/Enginex0/zeromount/releases/download/')
+              dst=work/'upstream.zip'; subprocess.run(['curl','-fsSL','--retry','2','--max-time','90',u,'-o',str(dst)],check=True)
+              with zipfile.ZipFile(dst) as z:
+                  candidates=[n for n in z.namelist() if PurePosixPath(n).name=='nuke-android14-6.1.ko']
+                  for path in candidates:
+                      h=hashlib.sha256(z.read(path)).hexdigest();report['release_assets_checked'].append({'asset':a['name'],'module_path':path,'sha256':h})
+                      if h==report['supplied_binary_sha256']:report['matching_published_binary']=True
+              dst.unlink()
+          # A matching published hash does not establish a safe module or a
+          # reproducible build against the current Samsung 6.1.162 ABI.
+          (work/'report/R10-ZEROMOUNT-UPSTREAM-PROVENANCE.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-ZeroMount-upstream-provenance-NOT-INSTALLABLE
+          path: ${{ runner.temp }}/r10-zm-upstream/report/
+          if-no-files-found: warn
+          retention-days: 30
