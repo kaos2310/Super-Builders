@@ -331,6 +331,7 @@ jobs:
           p,w,r=map(Path,sys.argv[1:])
           manifest=json.loads((p/"uid-runtime-manifest.json").read_text())
           sha=lambda path: hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+          assert sha(p/"uid-runtime-manifest.json")=="d97bb1f4ae808efd8c73fabb0908c652bcfe76d6578f18bbaeb210b75980ad32"
           assert manifest["runtime_supported_mask"]==7 and manifest["runtime_symbol_switch_supported"] is False
           assert sha(p/"uid-runtime-kernel.patch")=="d20735f35a0c70dea84f80678487afcd9fccadc8ca8b02ea4b4e3576820e654c"
           assert sha(p/"uid-runtime-nova.patch")=="6d073dbba9987ad3bd158c3f11e93fedd0d68fa9e9c032fe35a3ec7c10140afa"
@@ -455,6 +456,7 @@ jobs:
           test "$rc" = 0 && test "$krc" = 0
           test "$rc" = 0 && test "$krc" = 0
       - name: Build full ARM64 Image and modules from all tested feature sources
+        id: linked_image
         shell: bash
         run: |
           set -euo pipefail
@@ -471,6 +473,7 @@ jobs:
           cp "$work/build/.config" "$report/linked.config"
           printf '0\n' > "$report/enhanced-image-build-exit.txt"
       - name: Audit the pinned native KPM engine on the actual linked R10 Image
+        id: kpm_image_audit
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -557,6 +560,8 @@ jobs:
           print("Not flashable: independent stock CRC, PAC impact review and runtime/device validation outstanding")
           PY
       - name: Verify the pinned R9 control ABI and keep release blocked until full parity
+        id: r9_abi
+        if: always() && steps.linked_image.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -567,6 +572,29 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17600142482/zip" > "$work/r9-reference.zip"
           python3 "$GITHUB_WORKSPACE/features/r10/verify-r9-abi.py" "$work/r9-reference.zip" "$work/build/Module.symvers" "$report/r9-abi-regression.json"
           printf '%s\n' 'The linked enhanced candidate is not a flashable release. R9 is not an independent stock ABI reference. Final stock DLKM CRC evidence, ZeroMount legacy ABI and PAC impact review plus device test are still required. Runtime symbols are unsupported by request.' > "$report/RELEASE-BLOCKED.txt"
+      - name: Preserve linked original Image for independent firmware and packaging validation
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && steps.linked_image.outcome == 'success'
+        with:
+          name: R10-RAW-LINKED-IMAGE-FOR-VERIFICATION-NOT-FLASHABLE
+          path: |
+            ${{ runner.temp }}/r10-sources/build/arch/arm64/boot/Image
+            ${{ runner.temp }}/r10-sources/build/System.map
+            ${{ runner.temp }}/r10-report/linked.config
+            ${{ runner.temp }}/r10-report/Module.symvers
+          if-no-files-found: error
+          retention-days: 30
+      - name: Preserve audited KPM binary for later independent review (not an installer)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && steps.kpm_image_audit.outcome == 'success' && steps.r9_abi.outcome == 'success'
+        with:
+          name: R10-RAW-KPM-IMAGE-FOR-VERIFICATION-NOT-FLASHABLE
+          path: |
+            ${{ runner.temp }}/r10-sources/kpm-audit/Image
+            ${{ runner.temp }}/r10-report/R10-KPM-IMAGE-AUDIT.json
+            ${{ runner.temp }}/r10-report/r9-abi-regression.json
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
