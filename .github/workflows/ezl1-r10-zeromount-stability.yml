@@ -1,0 +1,660 @@
+name: R10 ZeroMount stability full kernel and independent stock ABI
+run-name: SM-S928B EZL1 R10 ZeroMount stability / full Image / stock ABI
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-zeromount-stability.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ezl1-r10-zeromount-stability-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source-preflight:
+    name: Build safety-corrected R10 Image; independently check stock ABI and KPM diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      NOVA_PIN: 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+      SUSFS_PIN: a660a45bb3c41394d62a91b505e003f0ee6c59f5
+      SAMSUNG_PIN: a0b4d20cf92723c7746d3b2fbcd2b042efd20612
+      TARGET_FIRMWARE: S928BXXS6EZL1
+      TARGET_CSC: EUX
+      TARGET_RELEASE: 6.1.162-android14-11-34343818-abS928BXXS6EZL1
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Record exact target and current candidate configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/r10-report"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          config = {}
+          for line in Path("profile/kernel.config").read_text().splitlines():
+              if line.startswith("CONFIG_") and "=" in line:
+                  name, value = line.split("=", 1)
+                  config[name] = value
+              elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
+                  config[line[2:-11]] = "n"
+          enabled = """KSU KSU_MANUAL_SU KPM KSU_SUSFS KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_UID_GATED_HIDING KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP KSU_SUSFS_SUS_KSTAT_REDIRECT KSU_SUSFS_UNICODE_FILTER KSU_SUSFS_HIDDEN_NAME GUNYAH GUNYAH_PLATFORM_HOOKS GUNYAH_VCPU GUNYAH_IRQFD GUNYAH_IOEVENTFD DIRECT_RECLAIM_FILE_PAGES_ONLY BALANCE_ANON_FILE_RECLAIM EROFS_FS_ZIP_LZMA XZ_DEC_MICROLZMA ZRAM ZRAM_DEF_COMP_LZ4KD WIREGUARD TCP_CONG_BBR LTO_CLANG_THIN MODVERSIONS SECURITY_SELINUX ARM64_PTR_AUTH NAMESPACES IPC_NS PID_NS USER_NS NET_NS CGROUPS CGROUP_BPF BPF BPF_SYSCALL MEMCG SYSVIPC POSIX_MQUEUE DEVTMPFS BLK_DEV_LOOP EXT4_FS OVERLAY_FS FUSE_FS TUN VETH BRIDGE NF_CONNTRACK NF_NAT IP_NF_NAT IP6_NF_NAT IP_SET IKCONFIG IKCONFIG_PROC""".split()
+          disabled = "CGROUP_PIDS CFS_BANDWIDTH LRU_GEN_STATS".split()
+          expected = {**{"CONFIG_"+k: "y" for k in enabled},
+                      **{"CONFIG_"+k: "n" for k in disabled}}
+          mismatches = {k: {"expected": v, "actual": config.get(k, "absent")}
+                        for k, v in expected.items() if config.get(k, "absent") != v}
+          report = {
+              "stage": "native-source-candidate-and-image-diagnostics",
+              "firmware": os.environ["TARGET_FIRMWARE"],
+              "csc": os.environ["TARGET_CSC"],
+              "kernel_release": os.environ["TARGET_RELEASE"],
+              "nova": os.environ["NOVA_PIN"],
+              "susfs": os.environ["SUSFS_PIN"],
+              "samsung_base": os.environ["SAMSUNG_PIN"],
+              "reference": "9ba216c256d3453b47bdff2ff62f05efa05a084b",
+              "reference_image_sha256": "0e702f0603f1b4fb9fff2bf8cdff1a26bc57d016845b731d0297317f342c3e89",
+              "config_checks": len(expected),
+              "config_passed": len(expected)-len(mismatches),
+              "config_mismatches": mismatches,
+              "compile_completed": False,
+              "stock_dlkm_crc_checked": False,
+              "kpm_engine_abi_checked": False,
+              "device_boot_tested": False,
+              "flashable": False,
+          }
+          path = Path(os.environ["RUNNER_TEMP"])/"r10-report"/"preflight.json"
+          path.write_text(json.dumps(report,indent=2)+"\n")
+          print(path.read_text())
+          PY
+      - name: Fetch upstream pinned sources and check EZL1 patch compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          mkdir -p "$work"
+          fetch_pin() {
+            local dir="$1" url="$2" pin="$3"
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$url"
+            git -C "$dir" fetch --no-tags --depth=1 origin "$pin"
+            git -C "$dir" checkout --detach -q FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
+          }
+          fetch_pin "$work/nova" https://git.nya.shirkneko.top:20003/shirkneko/SukiSU "$NOVA_PIN"
+          fetch_pin "$work/susfs" https://gitlab.com/simonpunk/susfs4ksu.git "$SUSFS_PIN"
+          grep -E 'SUSFS_VERSION[[:space:]]+"v2\.4\.0"' "$work/susfs/kernel_patches/include/linux/susfs.h"
+          printf 'nova=%s\nsusfs=%s\n' "$(git -C "$work/nova" rev-parse HEAD)" "$(git -C "$work/susfs" rev-parse HEAD)" > "$report/source-pins.txt"
+          git init -q "$work/samsung"
+          git -C "$work/samsung" remote add origin https://github.com/bushman74/SM-S928B-Kernel.git
+          git -C "$work/samsung" sparse-checkout set kernel_platform/common
+          git -C "$work/samsung" fetch --filter=blob:none --depth=1 origin "$SAMSUNG_PIN"
+          git -C "$work/samsung" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/samsung" rev-parse HEAD)" = "$SAMSUNG_PIN"
+          printf 'samsung=%s\n' "$SAMSUNG_PIN" >> "$report/source-pins.txt"
+          mv "$work/samsung/kernel_platform/common" "$work/common"
+          git -C "$work/common" apply --check "$GITHUB_WORKSPACE/profile/samsung-ezl1.patch"
+          git -C "$work/common" apply "$GITHUB_WORKSPACE/profile/samsung-ezl1.patch"
+          patch="$work/susfs/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"
+          sha256sum "$patch" > "$report/susfs-patch-sha256.txt"
+          rc=0
+          git -C "$work/common" apply --check "$patch" > "$report/susfs-gki-apply-check.txt" 2>&1 || rc=$?
+          cat "$report/susfs-gki-apply-check.txt"
+          printf '%s\n' "$rc" > "$report/susfs-gki-apply-exit.txt"
+          python3 "$GITHUB_WORKSPACE/ci/r10/assemble-susfs.py" "$patch" "$GITHUB_WORKSPACE/ci/r10/susfs-ezl1-five.patch" "$work/susfs-port.patch"
+          sha256sum "$work/susfs-port.patch" > "$report/resolved-patch-sha256.txt"
+          git -C "$work/common" apply --check "$work/susfs-port.patch" 2>&1 | tee "$report/resolved-apply-check.txt"
+          git -C "$work/common" apply "$work/susfs-port.patch"
+          test -z "$(find "$work/common" -name '*.rej' -print -quit)"
+          grep -F 'ksu_boot_prepare_init_read(fd);' "$work/common/fs/read_write.c"
+          cp -a "$work/susfs/kernel_patches/fs/." "$work/common/fs/"
+          cp -a "$work/susfs/kernel_patches/include/linux/." "$work/common/include/linux/"
+          printf '0\n' > "$report/resolved-apply-exit.txt"
+      - name: Checkout immutable previous full-feature controller for compatibility review
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: 9ba216c256d3453b47bdff2ff62f05efa05a084b
+          path: r10-reference
+          sparse-checkout: build-center/ci/compat
+          persist-credentials: false
+      - name: Apply exact reconciled Nova source adapter and preserve EZL1 boot integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          profile="$GITHUB_WORKSPACE/profile"
+          common="$work/common"
+          nova="$work/nova"
+          old="$GITHUB_WORKSPACE/r10-reference/build-center/ci/compat/nova-35004.patch"
+          python3 "$GITHUB_WORKSPACE/ports/r10/assemble-native.py" "$old" "$GITHUB_WORKSPACE/ports/r10/nova35204-manual-four.patch" "$work/native-adapter.patch"
+          git -C "$nova" apply --check "$work/native-adapter.patch" 2>&1 | tee "$report/native-adapter-apply-check.txt"
+          git -C "$nova" apply "$work/native-adapter.patch"
+          printf '0\n' > "$report/native-adapter-apply-exit.txt"
+          git -C "$nova" diff --stat > "$report/native-adapter-diff-stat.txt"
+          install -m 0644 "$profile/ksu_boot_rc.h" "$common/include/linux/ksu_boot_rc.h"
+          install -m 0644 "$profile/samsung-ezl1-gki-certificates.pem" "$common/certs/samsung-ezl1-gki-certificates.pem"
+          python3 "$GITHUB_WORKSPACE/ports/r10/native-boot.py" "$common" "$nova" "$profile" "$work/susfs-port.patch"
+          git -C "$common" apply --reverse --check "$work/susfs-manual-selinux.reverse.patch"
+          git -C "$common" apply --reverse "$work/susfs-manual-selinux.reverse.patch"
+          # Keep the exact upstream SUSFS implementation intact. The SELinux
+          # services/avc code still refers to these APIs, and the original
+          # block also contains the paired credential save/restore helpers.
+          python3 - "$common" "$nova" <<'PY'
+          from pathlib import Path
+          import re, sys
+          common,nova=map(Path,sys.argv[1:])
+          p=common/"fs/susfs.c"
+          s=p.read_text()
+          for declaration in ("static struct cred *susfs_switch_to_ksu_domain(void)",
+                              "static void susfs_restore_creds(struct cred *orig_cred)",
+                              "bool susfs_is_sus_type_rcu(u32 type_value)",
+                              "void susfs_spoof_avd_allowed_rcu("):
+              assert s.count(declaration)==1, declaration
+          print("Preserved all four upstream SUSFS credential and services API definitions")
+          p=nova/"kernel/Kbuild"
+          s=p.read_text()
+          for name,value in (("VERSION_BASE","30000"),("VERSION_OFFSET","996")):
+              assert re.search("^"+name+r"\s*:=\s*"+value+r"\s*$",s,re.M), name
+          for name,value in (("LOCAL_COUNT","4208"),("KSU_VERSION","35204"),("KSU_VERSION_FULL","v3.0.1-0635e35c@ezl1-r10-native-candidate")):
+              s,n=re.subn("^"+name+r"\s*:=.*$",lambda m:name+" := "+value,s,flags=re.M)
+              assert n==1, name
+          p.write_text(s)
+          PY
+          test -f "$nova/kernel/extension/kpm/kpm.c"
+          git -C "$nova" ls-tree -r HEAD kernel/extension/kpm > "$report/kpm-source-tree.txt"
+          if [[ ! -e "$nova/kernel/include/uapi" && ! -L "$nova/kernel/include/uapi" ]]; then ln -s ../../uapi "$nova/kernel/include/uapi"; fi
+          ln -s ../../nova/kernel "$common/drivers/kernelsu"
+          printf '0\n' > "$report/native-source-assembled-exit.txt"
+      - name: Checkout exact previous full-feature recipe
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: f269b2d31779901efe920c3c8a3f00838e35e119
+          path: r10-reference-builder
+          sparse-checkout: |
+            android14-6.1/build-helpers
+            android14-6.1/SukiSU-Ultra/patches
+          persist-credentials: false
+      - name: Apply enhanced SUSFS reference code and bootconfig / logging guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          common="$work/common"
+          nova="$work/nova"
+          builder="$GITHUB_WORKSPACE/r10-reference-builder/android14-6.1"
+          helpers="$builder/build-helpers"
+          # Snapshot only affected source files for a reviewable patch.
+          git -C "$common" init -q
+          git -C "$common" add fs include/linux kernel security/selinux
+          git -C "$common" -c user.name=R10-CI -c user.email=ci@example.invalid commit -qm 'Ephemeral baseline for enhanced feature delta'
+          export SUSFS_EXPECTED_VERSION=v2.4.0
+          bash "$helpers/apply-enhanced-susfs-v2.2.sh" "$common" "$nova" "$builder/SukiSU-Ultra/patches/51_enhanced_susfs-android14-6.1.patch" 2>&1 | tee "$report/enhanced-susfs.log"
+          bash "$helpers/apply-susfs-bootconfig-static-key-fix.sh" "$common" 2>&1 | tee "$report/bootconfig-fix.log"
+          # SUSFS 2.4.0 moved the symbol-list handling from kernel/kallsyms.c
+          # to the host kallsyms generator. Reuse just the logging state fix,
+          # not the incompatible 2.3.x runtime-filter helper.
+          python3 - "$helpers/configure-susfs-log-default.sh" "$work/log-only.sh" "$common" <<'PY'
+          from pathlib import Path
+          import sys
+          old, out, common = map(Path, sys.argv[1:])
+          s = old.read_text()
+          anchor = '\nKALLSYMS_HARDENER='
+          assert s.count(anchor) == 1, "unexpected reference helper layout"
+          host = (common / "scripts/kallsyms.c").read_text()
+          link = (common / "scripts/link-vmlinux.sh").read_text()
+          assert "static int ksu_susfs_symbol_hide;" in host
+          assert '"--ksu-susfs-symbol-hide"' in host or '"ksu-susfs-symbol-hide"' in host
+          assert "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS" in link
+          assert "--ksu-susfs-symbol-hide" in link
+          out.write_text(s.split(anchor, 1)[0] + "\n")
+          print("SUSFS 2.4.0 upstream host symbol handling preserved; obsolete old runtime filter not replayed")
+          PY
+          bash "$work/log-only.sh" "$common" 2>&1 | tee "$report/log-default.log"
+          p="$builder/SukiSU-Ultra/patches/60_zeromount-android14-6.1.patch"
+          # Reconcile the eight context-drift hunks at exact anchors.
+          # All unchanged sections still use zero-fuzz patch application.
+          python3 - "$common" "$p" "$work" "$helpers" <<'PY'
+          from pathlib import Path
+          import importlib.util, re, sys
+          common, patch, work, helpers = map(Path, sys.argv[1:])
+          spec = importlib.util.spec_from_file_location("vfs", helpers / "apply-enhanced-susfs-vfs.py")
+          vfs = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(vfs)
+          parts = re.split(r"(?=^--- )", patch.read_text(), flags=re.M)
+          out = []
+          edits = {}
+          def hunk(path, index):
+              return vfs.added_hunks(patch, path)[index]
+          def insert(path, anchor, addition, before=False):
+              t = edits.get(path, (common/path).read_text())
+              if addition.strip() in t:
+                  raise RuntimeError(f"Unexpected preexisting addition: {path}")
+              edits[path] = vfs.once(t, anchor, addition + anchor if before else anchor + addition)
+          for part in parts:
+              if not part.strip():
+                  continue
+              path = re.search(r"^\+\+\+ b/([^\t\n]+)", part, re.M).group(1)
+              if path in ("arch/arm64/configs/gki_defconfig","fs/proc/task_mmu.c","fs/stat.c","fs/readdir.c"):
+                  continue
+              if path == "fs/Kconfig":
+                  insert(path, "config KSU_SUSFS_SUS_KSTAT_REDIRECT\n", hunk(path,0), True)
+                  continue
+              drop = {"fs/namei.c":0,"fs/proc/base.c":1,"fs/statfs.c":0}.get(path)
+              if drop is not None:
+                  head,*hunks = re.split(r"(?=^@@ )",part,flags=re.M)
+                  out.append(head+"".join(x for i,x in enumerate(hunks) if i!=drop))
+              else:
+                  out.append(part)
+          insert("fs/namei.c", '#include "internal.h"\n', hunk("fs/namei.c",0))
+          insert("fs/proc/base.c", "\tpathname = d_path(path, tmp, PATH_MAX);\n", hunk("fs/proc/base.c",1), True)
+          insert("fs/statfs.c", '#include "internal.h"\n', hunk("fs/statfs.c",0))
+          insert("fs/readdir.c", "#include <asm/unaligned.h>\n", hunk("fs/readdir.c",0))
+          # Preserve the normal directory stream. The legacy patch injected
+          # from the start of the caller buffer, even after real entries had
+          # been written. For this source-only candidate, use the native
+          # Android getdents64 ABI and inject only on an empty real read.
+          # Legacy getdents/compat layouts need their own ABI review.
+          t=edits["fs/readdir.c"]
+          matches=list(re.finditer(r"^SYSCALL_DEFINE3\(getdents64,",t,re.M))
+          assert len(matches)==1
+          a=matches[0].start()
+          b=t.index("\n}\n",a)+3
+          body=t[a:b]
+          before="\terror = iterate_dir(f.file, &buf.ctx);\n"
+          after="\tif (error >= 0)\n\t\terror = buf.error;\n"
+          assert body.count(before)==1 and body.count(after)==1
+          body=body.replace(before, "#ifdef CONFIG_ZEROMOUNT\n\tif (f.file->f_pos >= ZEROMOUNT_MAGIC_POS) {\n\t\terror = 0;\n\t\tgoto zm_empty_read;\n\t}\n#endif\n"+before,1)
+          body=body.replace(after,after+"""
+          #ifdef CONFIG_ZEROMOUNT
+          zm_empty_read:
+                  if (error == 0 && !buf.prev_reclen && !signal_pending(current)) {
+                          void __user *cursor = dirent;
+                          int remaining = buf.count;
+
+                          zeromount_inject_dents64(f.file, &cursor, &remaining,
+                                                   &f.file->f_pos);
+                          error = buf.count - remaining;
+                          goto zm_done;
+                  }
+          #endif
+          """,1)
+          assert body.count("\tfdput_pos(f);\n")==1
+          body=body.replace("\tfdput_pos(f);\n","#ifdef CONFIG_ZEROMOUNT\nzm_done:\n#endif\n\tfdput_pos(f);\n",1)
+          edits["fs/readdir.c"]=t[:a]+body+t[b:]
+          for path,t in edits.items():
+              (common/path).write_text(t)
+          (work/"zeromount-filtered.patch").write_text("".join(out))
+          print("Resolved eight context drifts using exact anchors; legacy dirent ABI remains unvalidated")
+          PY
+          patch -d "$common" -p1 --batch --forward --dry-run -F0 < "$work/zeromount-filtered.patch" 2>&1 | tee "$report/zeromount-apply-check.log"
+          patch -d "$common" -p1 --batch --forward -F0 --no-backup-if-mismatch < "$work/zeromount-filtered.patch"
+          python3 "$helpers/apply-enhanced-susfs-vfs.py" zeromount "$common" "$p"
+          bash "$helpers/verify-zeromount-susfs-source.sh" "$common" "$nova" 2>&1 | tee "$report/zeromount-source-test.log"
+          # Trim a single legacy extra end-of-file blank line, not code.
+          python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); p.write_text(p.read_text().rstrip("\n")+"\n")' "$common/fs/zeromount.c"
+          git -C "$common" add -N fs include/linux kernel security/selinux
+          git -C "$common" diff --check
+          git -C "$common" diff --binary > "$report/enhanced-feature-kernel.patch"
+          git -C "$nova" diff --binary > "$report/enhanced-feature-nova-cumulative.patch"
+          printf '0\n' > "$report/enhanced-feature-source-exit.txt"
+      - name: Apply exact tested Gunyah adaptive and reclaim patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          common="$RUNNER_TEMP/r10-sources/common"
+          report="$RUNNER_TEMP/r10-report"
+          patch="$GITHUB_WORKSPACE/features/r10/gunyah-ezl1.patch"
+          echo "ce675b3066bffc47e8bc7d416719ab740796867535687be82ede6a58ec7b234f  $patch" | sha256sum --check
+          git -C "$common" apply --check "$patch"
+          git -C "$common" apply "$patch"
+          printf '0\n' > "$report/gunyah-apply-exit.txt"
+      - name: Apply exact UIDGate and Runtime v1 source deltas
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          patches="$GITHUB_WORKSPACE/features/r10/uid-runtime"
+          python3 - "$patches" "$work" "$report" <<'PY'
+          from pathlib import Path
+          import hashlib,json,subprocess,sys
+          p,w,r=map(Path,sys.argv[1:])
+          manifest=json.loads((p/"uid-runtime-manifest.json").read_text())
+          sha=lambda path: hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+          assert sha(p/"uid-runtime-manifest.json")=="33dac7d20b95b93cf38a8b6620bde22fa224534284df0b8bb6550791476209da"
+          assert manifest["runtime_supported_mask"]==7 and manifest["runtime_symbol_switch_supported"] is False
+          assert sha(p/"uid-runtime-kernel.patch")=="d20735f35a0c70dea84f80678487afcd9fccadc8ca8b02ea4b4e3576820e654c"
+          assert sha(p/"uid-runtime-nova.patch")=="6d073dbba9987ad3bd158c3f11e93fedd0d68fa9e9c032fe35a3ec7c10140afa"
+          def source_path(key):
+              tree,path=key.split("/",1)
+              return (w/("common" if tree=="kernel" else "nova"))/path
+          for key,item in manifest["files"].items():
+              actual=sha(source_path(key))
+              assert actual==item["before"],f"Input source drift {key}: {actual} expected {item['before']}"
+          for tree,directory in (("kernel","common"),("nova","nova")):
+              args=["git","-C",str(w/directory),"apply","--whitespace=error-all"]
+              patch=str(p/("uid-runtime-"+tree+".patch"))
+              subprocess.run(args+["--check",patch],check=True)
+              subprocess.run(args+[patch],check=True)
+          for key,item in manifest["files"].items():
+              assert sha(source_path(key))==item["after"],f"Output source drift {key}"
+          (r/"uid-runtime-manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          print("PASS exact source SHA-256, 31 reviewed scopes; Runtime mask=7; upstream symbol management unchanged")
+          PY
+      - name: Test production runtime authorization, concurrency, and UID policy using mocked host credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          common="$work/common"
+          helpers="$GITHUB_WORKSPACE/r10-reference-builder/android14-6.1/build-helpers"
+          mkdir -p "$work/runtime-tests"
+          python3 - "$common" "$helpers" "$work/runtime-tests" "$report" <<'PY'
+          from pathlib import Path
+          import argparse,importlib.util,subprocess,sys
+          common,helpers,tmp,report=map(Path,sys.argv[1:])
+          s=(helpers/"susfs-runtime-41165/test_runtime.c").read_text()
+          assert s.count('#include "susfs_runtime.inc"')==1
+          s=s.replace('#include "susfs_runtime.inc"','#include "susfs_runtime_impl.h"')
+          anchor='r=request(); r.mask=16; r.expected_generation=1;'
+          assert s.count(anchor)==1
+          s=s.replace(anchor,'r=request(); r.mask=SUSFS_RT_SYMBOLS; r.expected_generation=1; CHECK(susfs_runtime_handle(CMD_SUSFS_RUNTIME_SET,&r)==-EINVAL); '+anchor)
+          (tmp/"runtime.c").write_text(s)
+          # Copy the literal production headers into an isolated host-test
+          # include directory; never shadow libc stddef.h with kernel stddef.h.
+          for src in (common/"include/linux/susfs_runtime_abi.h", common/"fs/susfs_runtime_impl.h"):
+              (tmp/src.name).write_bytes(src.read_bytes())
+          cflags=["cc","-Wall","-Wextra","-Werror","-O2","-pthread","-I"+str(tmp)]
+          for enabled in (False,True):
+              out=tmp/("enabled" if enabled else "disabled")
+              flags=["-DEXPECT_SUPPORTED="+("7" if enabled else "0"),"-DCONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS"]
+              if enabled: flags+=["-DCONFIG_"+x for x in ("KSU_SUSFS_UID_GATED_HIDING","KSU_SUSFS_HIDDEN_NAME","KSU_SUSFS_UNICODE_FILTER")]
+              subprocess.run(cflags+flags+[str(tmp/"runtime.c"),"-o",str(out)],check=True)
+              result=subprocess.check_output([str(out)],text=True)
+              print(result.strip())
+              with (report/"runtime-host-tests.log").open("a") as f:f.write(result)
+          spec=importlib.util.spec_from_file_location("uid_tests",helpers/"susfs-uid-gated/test.py")
+          uid=importlib.util.module_from_spec(spec);spec.loader.exec_module(uid)
+          h=(common/"include/linux/susfs_uid_gate.h").read_text()
+          assert h.count("#include <linux/susfs_runtime.h>")==1
+          mock="#define SUSFS_RT_UID_GATE 1U\nstatic inline bool susfs_runtime_enabled(unsigned int bit) { return bit == SUSFS_RT_UID_GATE; }"
+          h=h.replace("#include <linux/susfs_runtime.h>",mock)
+          args=argparse.Namespace(work_dir=tmp,cc="cc",wasm=False,aarch64_check=False)
+          for enabled in (False,True):
+              uid.compile_run(uid.harness(h,enabled),"uid-"+str(enabled),args)
+          uid.compile_run(uid.harness(h.replace(">= 10000U","> 10000U"),True),"uid-negative",args,expect_failure=True)
+          # An authorized disabled gate restores only the legacy consumer behavior.
+          h=h.replace("return bit == SUSFS_RT_UID_GATE;","(void)bit; return false;")
+          code=uid.harness(h,False).replace("#define bool _Bool","#define CONFIG_KSU_SUSFS_UID_GATED_HIDING 1\n#define bool _Bool")
+          code=code.replace("expected = ids[appid] >= 10000U;","expected = true;").replace("CHECK(!susfs_uid_gate_current());","CHECK(susfs_uid_gate_current());").replace("CHECK(!susfs_uid_gate_for_uid((unsigned int)-1));","CHECK(susfs_uid_gate_for_uid((unsigned int)-1));")
+          uid.compile_run(code,"uid-runtime-disabled",args)
+          print("PASS UID exact-header policy plus negative mutation and runtime-disabled behavior (mocked host test)")
+          (report/"uid-host-tests.txt").write_text("PASS enabled/disabled, negative mutation, runtime disabled; mocked credentials, not device test\n")
+          PY
+      - name: Apply exact ZeroMount memory and concurrency stability corrections
+        shell: bash
+        run: |
+          set -euo pipefail
+          common="$RUNNER_TEMP/r10-sources/common"
+          report="$RUNNER_TEMP/r10-report"
+          patch="$GITHUB_WORKSPACE/features/r10/release/zeromount-safety.patch"
+          printf '%s  %s\n' '65c7fd2470438606b6e860ca51af89ca286ad0a5bac3cde500f938109e553dd9' "$patch" | sha256sum -c
+          (cd "$common" && sha256sum -c <<'CHECKS'
+          43e36459b9463877dadebf05667362e2d29ba01b006b9c825dc2f080259262bb  fs/zeromount.c
+          c7c82de3b2d81063a5ec83ee8881ce6a979b2a8a32cd5db4ee12e0b774321958  fs/readdir.c
+          553dac69f05091ae5f947e371bfe19d2ee0dfe3aec98d4084a049dd6ae364e39  include/linux/zeromount.h
+          CHECKS
+          )
+          git -C "$common" apply --check --whitespace=error-all "$patch"
+          git -C "$common" apply --whitespace=error-all "$patch"
+          python3 "$GITHUB_WORKSPACE/features/r10/release/zeromount-safety-review.py" "$common" "$report/R10-ZEROMOUNT-STABILITY.json"
+          cp "$patch" "$report/zeromount-safety.patch"
+          git -C "$common" diff --check
+      - name: Compile enhanced SUSFS, ZeroMount and Gunyah source objects
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          profile="$GITHUB_WORKSPACE/profile"
+          common="$work/common"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libelf-dev libssl-dev flex bison bc dwarves
+          fetch_tools() {
+            local url=$1 destination=$2
+            mkdir -p "$destination"
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 600 "$url" | tar -xz -C "$destination"
+          }
+          fetch_tools "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/382db94fa9597402b69e252c36bf9902cc283b82/clang-r487747c.tar.gz" "$work/clang"
+          fetch_tools "https://android.googlesource.com/kernel/prebuilts/build-tools/+archive/e905be252a53d20c52bd9e59df3ff8fdd46b9eab/linux-x86.tar.gz" "$work/kernel-tools"
+          export PATH="$work/clang/bin:$work/kernel-tools/bin:$PATH"
+          mkdir -p "$work/build"
+          cp "$profile/kernel.config" "$work/build/.config"
+          cp "$profile/abi_symbollist.raw" "$work/build/abi_symbollist.raw"
+          grep -qx gh_rm_get_vmid "$work/build/abi_symbollist.raw" || printf 'gh_rm_get_vmid\n' >> "$work/build/abi_symbollist.raw"
+          LC_ALL=C sort -u "$work/build/abi_symbollist.raw" -o "$work/build/abi_symbollist.raw"
+          for opt in ZEROMOUNT KSU_SUSFS_UID_GATED_HIDING KSU_SUSFS_SUS_KSTAT_REDIRECT KSU_SUSFS_UNICODE_FILTER KSU_SUSFS_HIDDEN_NAME KPM KSU_SUSFS KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP; do
+            "$common/scripts/config" --file "$work/build/.config" --enable "$opt"
+          done
+          args=(-C "$common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE")
+          make "${args[@]}" olddefconfig 2>&1 | tee "$report/probe-config.log"
+          cp "$work/build/.config" "$report/probe.config"
+          for opt in ZEROMOUNT KSU_SUSFS_UID_GATED_HIDING KSU_SUSFS_SUS_KSTAT_REDIRECT KSU_SUSFS_UNICODE_FILTER KSU_SUSFS_HIDDEN_NAME KSU KPM KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_OPEN_REDIRECT KDP KDP_NS KDP_CRED RKP ARM64_PTR_AUTH ARM64_PTR_AUTH_KERNEL MODVERSIONS SECURITY_SELINUX SECURITY_DEFEX; do
+            grep -Fx "CONFIG_$opt=y" "$work/build/.config"
+          done
+          rc=0
+          make "${args[@]}" -j"$(nproc)" prepare 2>&1 | tee "$report/probe-prepare.log" || rc=$?
+          printf '%s\n' "$rc" > "$report/probe-prepare-exit.txt"
+          test "$rc" = 0
+          # A directory-only driver build does not traverse security/selinux/
+          # first, unlike a full kernel build. Generate the two real policy
+          # headers with Samsung's own host generator, not static placeholders.
+          make "${args[@]}" -j"$(nproc)" scripts/selinux/genheaders/ 2>&1 | tee "$report/probe-selinux-genheaders.log"
+          mkdir -p "$work/build/security/selinux"
+          "$work/build/scripts/selinux/genheaders/genheaders" \
+            "$work/build/security/selinux/flask.h" \
+            "$work/build/security/selinux/av_permissions.h"
+          test -s "$work/build/security/selinux/flask.h"
+          test -s "$work/build/security/selinux/av_permissions.h"
+          (cd "$work/build/security/selinux" && sha256sum flask.h av_permissions.h) > "$report/probe-selinux-headers.sha256"
+          rc=0
+          make "${args[@]}" -k -j"$(nproc)" fs/proc_namespace.o fs/proc/bootconfig.o fs/proc/fd.o fs/notify/fdinfo.o fs/proc/task_mmu.o fs/exec.o fs/namei.o fs/namespace.o fs/proc/base.o fs/read_write.o fs/susfs.o fs/open.o fs/stat.o fs/statfs.o fs/d_path.o fs/readdir.o fs/xattr.o fs/zeromount.o drivers/virt/gunyah/ security/selinux/avc.o security/selinux/hooks.o security/selinux/selinuxfs.o security/selinux/ss/services.o security/selinux/status.o 2>&1 | tee "$report/probe-compile.log" || rc=$?
+          printf '%s\n' "$rc" > "$report/probe-compile-exit.txt"
+          # Compile the actual Nova driver as well, including KPM. Preserve
+          # both independent exit codes for the next native-runtime port.
+          krc=0
+          make "${args[@]}" -k -j"$(nproc)" drivers/kernelsu/ 2>&1 | tee "$report/probe-nova-kpm-compile.log" || krc=$?
+          printf '%s\n' "$krc" > "$report/probe-nova-kpm-exit.txt"
+          test "$rc" = 0 && test "$krc" = 0
+          test "$rc" = 0 && test "$krc" = 0
+      - name: Build full ARM64 Image and modules from all tested feature sources
+        id: linked_image
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          common="$work/common"
+          export PATH="$work/clang/bin:$work/kernel-tools/bin:$PATH"
+          args=(-C "$common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE")
+          make "${args[@]}" -j"$(nproc)" Image modules 2>&1 | tee "$report/enhanced-image-build.log"
+          test -s "$work/build/arch/arm64/boot/Image"
+          test -s "$work/build/Module.symvers"
+          sha256sum "$work/build/arch/arm64/boot/Image" > "$report/enhanced-image.sha256"
+          cp "$work/build/Module.symvers" "$report/Module.symvers"
+          cp "$work/build/.config" "$report/linked.config"
+          printf '0\n' > "$report/enhanced-image-build-exit.txt"
+      - name: Audit the pinned native KPM engine on the actual linked R10 Image
+        id: kpm_image_audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          mkdir -p "$work/kpm-audit"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17606591803/zip" > "$work/kpm.zip"
+          python3 - "$work" "$report" "$GITHUB_WORKSPACE/r10-reference-builder/android14-6.1/build-helpers/sukisu-kpm-41165/build_and_patch.py" <<'PY'
+          from pathlib import Path
+          import gzip,hashlib,importlib.util,json,shutil,struct,subprocess,sys,zipfile
+          work,report,source=map(Path,sys.argv[1:])
+          root=work/"kpm-audit"
+          expected={"kpimg":"29d7ece2b74cd7659c1ab42c9e21fa83655c1f573f9365991cdf0fb5f078c80d",
+                    "kpimg.elf":"9e3ab25b2aed932fae8042c2e7d893ee496170e1b886b2344426d2bcb55d8c5b",
+                    "kptools":"d361b3d7ab93c13307c8b5f95c157c144d093e97c634f0175b83c8c82176aadf"}
+          with zipfile.ZipFile(work/"kpm.zip") as z:
+              e=json.loads(z.read("ENGINE-BUILD.json"))
+              t=json.loads(z.read("KPM-ABI-TESTS.json"))
+              assert e["sukisu_pin"]=="0635e35c6e6348f3be3502b1cadc56dfa9684ba5"
+              assert e["kernelpatch_pin"]=="6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678"
+              assert e["secret_handling_sha256"]=="9d1beb752fc002af35a4cb50dcb8f1e7d06427160730dcaa4ce35a7752aab6ae"
+              assert e["files"]==expected and t["abi_constants_match"] and t["native_functions_tested"]
+              for name,digest in expected.items():
+                  data=z.read(name)
+                  assert hashlib.sha256(data).hexdigest()==digest,name
+                  (root/name).write_bytes(data)
+              (report/"KPM-ENGINE-BUILD.json").write_text(json.dumps(e,indent=2)+"\n")
+              (report/"KPM-ABI-TESTS.json").write_text(json.dumps(t,indent=2)+"\n")
+          (root/"kptools").chmod(0o755)
+          spec=importlib.util.spec_from_file_location("kpm",source)
+          kpm=importlib.util.module_from_spec(spec);spec.loader.exec_module(kpm)
+          image=work/"build/arch/arm64/boot/Image"
+          shutil.copyfile(image,root/"Image")
+          receipt=kpm.patch(root/"Image",root/"kptools",root/"kpimg",root,e)
+          original=image.read_bytes()
+          patched=(root/"Image").read_bytes()
+          for blob in (original,patched):
+              assert blob.count(b"IKCFG_ST")==1
+              a=blob.index(b"IKCFG_ST")+8
+              b=blob.index(b"IKCFG_ED",a)
+              config=gzip.decompress(blob[a:b]).decode()
+              for opt in ("KPM","KSU","KSU_SUSFS","KSU_SUSFS_UID_GATED_HIDING","KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS","KDP","RKP","ARM64_PTR_AUTH","SECURITY_SELINUX","MODVERSIONS"):
+                  assert "CONFIG_"+opt+"=y" in config.splitlines(),opt
+              assert b"CONFIG_KSU_SUSFS_UID_GATED_HIDING\n\0" in blob
+          # Map every recorded PAC/NOP change to the actual linked ELF,
+          # checking the original instruction bytes before recording symbols.
+          # No PAC changes are accepted for release simply because mapping works.
+          vmlinux=work/"build/vmlinux"
+          elf=vmlinux.read_bytes()
+          assert elf[:6]==b"\x7fELF\x02\x01" and struct.unpack_from("<H",elf,18)[0]==183
+          phoff=struct.unpack_from("<Q",elf,32)[0]
+          entsize,count=struct.unpack_from("<HH",elf,54)
+          segments=[]
+          for i in range(count):
+              typ,flags,off,va,pa,fs,ms,align=struct.unpack_from("<IIQQQQQQ",elf,phoff+i*entsize)
+              if typ==1:segments.append((va,off,fs))
+          nm=subprocess.check_output([str(work/"clang/bin/llvm-nm"),"--defined-only","--numeric-sort","--print-size",str(vmlinux)],text=True)
+          sym=[]
+          text=None
+          for line in nm.splitlines():
+              fields=line.split()
+              if len(fields)!=4:continue
+              addr,size,kind,name=fields
+              if name=="_text":text=int(addr,16)
+              if kind in ("t","T") and int(size,16)>0:sym.append((int(addr,16),int(size,16),name))
+          assert text is not None
+          for change in receipt["native_pac_nop_changes"]:
+              address=text+change["offset"]
+              candidates=[(v,o,f) for v,o,f in segments if v<=address and address+4<=v+f]
+              assert len(candidates)==1,hex(address)
+              v,o,f=candidates[0]
+              assert elf[o+address-v:o+address-v+4].hex()==change["before"],hex(address)
+              names=[(name,address-a) for a,s,name in sym if a<=address<a+s]
+              change["linked_vaddr"]=hex(address)
+              change["linked_functions"]=names
+          receipt.update({"firmware":"S928BXXS6EZL1","r10_image_audited":True,
+                          "pac_change_count":len(receipt["native_pac_nop_changes"]),
+                          "pac_change_locations_reviewed":False,"stock_dlkm_checked":False,
+                          "runtime_symbol_switch_supported":False,"flashable":False})
+          (report/"R10-KPM-IMAGE-AUDIT.json").write_text(json.dumps(receipt,indent=2)+"\n")
+          print("PASS static KPM transformation / normalized recovery and embedded config; PAC changes",receipt["pac_change_count"])
+          print("Not flashable: independent stock CRC, PAC impact review and runtime/device validation outstanding")
+          PY
+      - name: Verify the pinned R9 control ABI and keep release blocked until full parity
+        id: r9_abi
+        if: always() && steps.linked_image.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17600142482/zip" > "$work/r9-reference.zip"
+          python3 "$GITHUB_WORKSPACE/features/r10/verify-r9-abi.py" "$work/r9-reference.zip" "$work/build/Module.symvers" "$report/r9-abi-regression.json"
+          printf '%s\n' 'The linked enhanced candidate is not a flashable release. R9 is not an independent stock ABI reference. Final stock DLKM CRC evidence, ZeroMount legacy ABI and PAC impact review plus device test are still required. Runtime symbols are unsupported by request.' > "$report/RELEASE-BLOCKED.txt"
+      - name: Recompare exact independently extracted original EZL1 modules against the safety-corrected Image
+        id: stock_abi
+        if: always() && steps.linked_image.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          mkdir -p "$work/stock"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17619001426/zip" > "$work/stock/stock.zip"
+          echo "6b2e1cad868b026a5b63ce2aefff5ddf7872bdda3cc8d0f147933863899c49db  $work/stock/stock.zip" | sha256sum -c
+          python3 - "$work/stock" <<'PYCODE'
+          from pathlib import Path,PurePosixPath
+          import sys,shutil,zipfile
+          root=Path(sys.argv[1])
+          with zipfile.ZipFile(root/'stock.zip') as z:
+              for f in z.infolist():
+                  if f.is_dir():continue
+                  p=PurePosixPath(f.filename)
+                  assert not p.is_absolute() and '..' not in p.parts and (f.external_attr>>16)&0o170000!=0o120000
+                  if p.name=='stock-provenance.json':target=root/p.name
+                  else:
+                      assert 'modules' in p.parts
+                      target=root/'modules'/Path(*p.parts[p.parts.index('modules')+1:])
+                  assert not target.exists()
+                  target.parent.mkdir(parents=True,exist_ok=True)
+                  with z.open(f) as a,target.open('wb') as b:shutil.copyfileobj(a,b)
+          PYCODE
+          sudo apt-get install -y --no-install-recommends zstd
+          python3 "$GITHUB_WORKSPACE/features/r10/release/verify-stock-abi.py" --modules "$work/stock/modules" --provenance "$work/stock/stock-provenance.json" --symvers "$work/build/Module.symvers" --output "$report/EZL1-STOCK-ABI.json"
+      - name: Preserve linked original Image for independent firmware and packaging validation
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && steps.linked_image.outcome == 'success'
+        with:
+          name: R10-RAW-LINKED-IMAGE-FOR-VERIFICATION-NOT-FLASHABLE
+          path: |
+            ${{ runner.temp }}/r10-sources/build/arch/arm64/boot/Image
+            ${{ runner.temp }}/r10-sources/build/System.map
+            ${{ runner.temp }}/r10-report/linked.config
+            ${{ runner.temp }}/r10-report/Module.symvers
+          if-no-files-found: error
+          retention-days: 30
+      - name: Preserve audited KPM binary for later independent review (not an installer)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && steps.kpm_image_audit.outcome == 'success' && steps.r9_abi.outcome == 'success'
+        with:
+          name: R10-RAW-KPM-IMAGE-FOR-VERIFICATION-NOT-FLASHABLE
+          path: |
+            ${{ runner.temp }}/r10-sources/kpm-audit/Image
+            ${{ runner.temp }}/r10-report/R10-KPM-IMAGE-AUDIT.json
+            ${{ runner.temp }}/r10-report/r9-abi-regression.json
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-Nova35204-SUSFS240-UIDGate-Runtime-KPM-Image-Audit-NOT-FLASHABLE
+          path: ${{ runner.temp }}/r10-report/
+          if-no-files-found: warn
+          retention-days: 30
+
