@@ -1,0 +1,15 @@
+diff --git a/tools/symbol.c b/tools/symbol.c
+--- a/tools/symbol.c
++++ b/tools/symbol.c
+@@ -243,7 +243,10 @@
+         symbol->memblock_reserve_relo = get_symbol_offset_exit(kallsym, img_buf, "__memblock_reserve");
+     }
+     
+-    symbol->memblock_free_relo = get_symbol_offset_exit(kallsym, img_buf, "memblock_free");
++    /* EZL1 / Linux 6.1: caller supplies a physical range, not a virtual
++     * pointer. Require the physical-address freeing API for this target.
++     * Fail at patch creation if this exact API is missing. */
++    symbol->memblock_free_relo = get_symbol_offset_exit(kallsym, img_buf, "memblock_phys_free");
+ 
+     symbol->memblock_mark_nomap_relo = get_symbol_offset_zero(kallsym, img_buf, "memblock_mark_nomap");
+ 
