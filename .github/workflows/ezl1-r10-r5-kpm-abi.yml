@@ -1,0 +1,212 @@
+name: R10 R5 KPM physical-memory ABI compatibility build
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-r5-kpm-abi.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: f269b2d31779901efe920c3c8a3f00838e35e119
+          path: builder
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: 9ba216c256d3453b47bdff2ff62f05efa05a084b
+          path: controller
+          persist-credentials: false
+      - name: Fetch and verify exact linked R10 Image and previous diagnostic
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/r10-pac/input"
+          cd "$RUNNER_TEMP/r10-pac/input"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/51228746590" > run.json
+          python3 -c 'import json; d=json.load(open("run.json")); assert d["head_sha"]=="747f0857222a4400ca6130a256abe12446c422ef" and d["conclusion"]=="success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17619942035/zip" > linked.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17619952068/zip" > diag.zip
+          echo '3d9a55bdd0643351f32a11c7722603c5c36604a2ddcb2fd670ab96881e267dfe  linked.zip' | sha256sum -c
+          echo '725115f7ebf9560697dd46b5a02f16534a7bf3bfc6f36155a7f2bffbf198ce48  diag.zip' | sha256sum -c
+          python3 - <<'PY'
+          import zipfile,shutil
+          from pathlib import PurePosixPath
+          for archive, names in [('linked.zip', ['Image','Module.symvers','System.map']),('diag.zip',['R10-KPM-IMAGE-AUDIT.json','r9-abi-regression.json','EZL1-STOCK-ABI.json','R10-ZEROMOUNT-STABILITY.json'])]:
+              with zipfile.ZipFile(archive) as z:
+                  for name in names:
+                      hits=[n for n in z.namelist() if PurePosixPath(n).name==name]
+                      assert len(hits)==1,(name,hits)
+                      with z.open(hits[0]) as src,open(name,'wb') as dst:shutil.copyfileobj(src,dst)
+          with zipfile.ZipFile('diag.zip') as z:
+              with z.open('Image') as src,open('R4.Image','wb') as dst:shutil.copyfileobj(src,dst)
+          PY
+          echo '9a864b9a48139a4ecc9f861545974d86e42953a2f0e9e62f178db40c50cf9303  R4.Image' | sha256sum -c
+          echo 'e7af223ce81fec20bc0c5d057dabde9fc1f4b0bfc00477d7bfa1c0ff8b58bb00  Image' | sha256sum -c
+      - name: Build exact audited KPM source with original map instruction preservation
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-pac"
+          out="$work/engine"
+          helpers="$work/helpers"
+          patch="$GITHUB_WORKSPACE/features/r10/release/kpm-pac-preserve.patch"
+          echo "485a45f76a2b5636946a42ed37be4410702bb174ec7369eca531a2cda39ca9ba  $patch" | sha256sum -c
+          r5_patch="$GITHUB_WORKSPACE/features/r10/release/r5-memblock-phys-free.patch"
+          echo "d70eabcc6762c1e93606c1dd85d023139e6d80e3208affccf01a49588311f309  $r5_patch" | sha256sum -c
+          cp -a "$GITHUB_WORKSPACE/builder/android14-6.1/build-helpers/sukisu-kpm-41165" "$helpers"
+          python3 - "$GITHUB_WORKSPACE/controller/build-center/ci/nova.py" "$helpers" "$patch" "$r5_patch" <<'PY'
+          import importlib.util
+          from pathlib import Path
+          import sys
+          path,root,patch,r5_patch=map(Path,sys.argv[1:])
+          spec=importlib.util.spec_from_file_location('nova',path)
+          mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+          mod.prepare_nova_kpm(root)
+          p=root/'build_and_patch.py'
+          s=p.read_text()
+          old="SUKISU_PIN='d7d042816b82b200c25b3a93dcc158ba0307cabf'"
+          assert s.count(old)==1
+          s=s.replace(old,"SUKISU_PIN='0635e35c6e6348f3be3502b1cadc56dfa9684ba5'")
+          old="    restore_secret_handling(engine)\n"
+          assert s.count(old)==1
+          s=s.replace(old,old+'''
+              source_patch=Path('''+repr(str(patch))+''')
+              assert sha(source_patch)=='485a45f76a2b5636946a42ed37be4410702bb174ec7369eca531a2cda39ca9ba'
+              subprocess.run(['git','-C',str(engine),'apply','--check','--whitespace=error-all',str(source_patch)],check=True)
+              subprocess.run(['git','-C',str(engine),'apply','--whitespace=error-all',str(source_patch)],check=True)
+              compat_patch=Path('''+repr(str(r5_patch))+''')
+              assert sha(compat_patch)=='d70eabcc6762c1e93606c1dd85d023139e6d80e3208affccf01a49588311f309'
+              subprocess.run(['git','-C',str(engine),'apply','--check','--whitespace=error-all',str(compat_patch)],check=True)
+              subprocess.run(['git','-C',str(engine),'apply','--whitespace=error-all',str(compat_patch)],check=True)
+              (out/'source-diff.patch').write_text(git(engine,'diff','HEAD')+'\\n')
+          ''')
+          old="'secret_handling_sha256':SECRET_HANDLING_SHA256,"
+          assert s.count(old)==1
+          s=s.replace(old,old+"\n            'pac_preservation_source_patch_sha256':'485a45f76a2b5636946a42ed37be4410702bb174ec7369eca531a2cda39ca9ba',")
+          old="'secret_handling_sha256':SECRET_HANDLING_SHA256,"
+          assert s.count(old)==1
+          s=s.replace(old,old+"\n            'r5_memblock_phys_free_patch_sha256':'d70eabcc6762c1e93606c1dd85d023139e6d80e3208affccf01a49588311f309',")
+          p.write_text(s)
+          PY
+          git init -q "$work/nova"
+          git -C "$work/nova" fetch --no-tags --depth=1 https://git.nya.shirkneko.top:20003/shirkneko/SukiSU 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+          git -C "$work/nova" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/nova" rev-parse HEAD)" = 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+          git init -q "$work/KernelPatch"
+          pin=6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678
+          found=0
+          for url in \
+            https://git.nya.shirkneko.top:20003/shirkneko/SukiSU_KernelPatch_patch.git \
+            https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch.git \
+            https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch.git \
+            https://github.com/SukiSU-Ultra/SukiSU_KernelPatch_patch.git; do
+            if git -C "$work/KernelPatch" fetch --no-tags "$url" "$pin"; then found=1; break; fi
+          done
+          test "$found" = 1
+          git -C "$work/KernelPatch" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/KernelPatch" rev-parse HEAD)" = "$pin"
+          python3 -B "$helpers/build_and_patch.py" --ksu "$work/nova" --work-dir "$work" --output "$out" --engine "$work/KernelPatch"
+          "$work/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin/aarch64-none-elf-nm" "$out/kpimg.elf" > "$out/engine-nm.txt"
+      - name: Require byte-exact unpatch and preserved original map region
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-pac"
+          python3 - "$work" <<'PY'
+          from pathlib import Path
+          import hashlib,json,re,secrets,shutil,struct,subprocess,sys
+          root=Path(sys.argv[1]);engine=root/'engine';src=root/'input';dest=root/'candidate';dest.mkdir()
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def run(args,key=None):
+              p=subprocess.run(list(map(str,args)),input=key,capture_output=True,text=True,timeout=600)
+              if p.returncode:raise RuntimeError('KPM tool failed: '+str(p.returncode))
+              return p.stdout+p.stderr
+          nm=(engine/'engine-nm.txt').read_text()
+          def sym(n):
+              m=re.findall(r'^([0-9a-f]+)\s+\S\s+'+re.escape(n)+r'$',nm,re.M)
+              assert len(m)==1,n
+              return int(m[0],16)
+          section=sym('_map_end')-sym('_map_start')
+          assert 0<section<=0x1000,section
+          original=(src/'Image').read_bytes()
+          assert original[56:60]==b'ARM\x64'
+          receipt=json.loads((engine/'ENGINE-BUILD.json').read_text())
+          assert receipt['secret_handling_sha256']=='9d1beb752fc002af35a4cb50dcb8f1e7d06427160730dcaa4ce35a7752aab6ae'
+          key=secrets.token_hex(24)+'\n'
+          log=run([engine/'kptools','-p','--skey-fd','0','-i',src/'Image','-k',engine/'kpimg','-o',dest/'Image'],key)
+          run([engine/'kptools','-u','-i',dest/'Image','-o',root/'Recovered.Image'])
+          recovered=(root/'Recovered.Image').read_bytes()
+          assert recovered==original,'Unpatch is not byte-exact'
+          matches=re.findall(r'Preserved original map anchor bytes \(offset: (0x[0-9a-f]+), size: (0x[0-9a-f]+)\)',log)
+          assert len(matches)==1
+          start,size=[int(x,16) for x in matches[0]]
+          assert size==0x1000 and 0<=start<start+size<=len(original) and start%16==0
+          patched=(dest/'Image').read_bytes()
+          assert patched[56:60]==b'ARM\x64' and len(patched)>len(original)
+          assert patched[start:start+size]==original[start:start+size]
+          old=json.loads((src/'R10-KPM-IMAGE-AUDIT.json').read_text())
+          assert old['original_sha256']==sha(src/'Image')
+          assert old['patched_sha256']==sha(src/'R4.Image')
+          assert old['native_pac_nop_changes']==[] and old['prior_pac_instructions_preserved']==20
+          assert patched[:4]==original[:4] and patched[8:16]==original[8:16] and patched[24:len(original)]==original[24:]
+          symbols={}
+          for line in (src/'System.map').read_text().splitlines():
+              fields=line.split()
+              if len(fields)>=3: symbols[fields[2]]=int(fields[0],16)
+          base=symbols['_text']
+          legacy=symbols['memblock_free']-base
+          physical=symbols['memblock_phys_free']-base
+          assert legacy==0x347180 and physical==0x3471d4 and physical!=legacy
+          # Find the unique preset via its public, fixed image/memory size fields.
+          # Compare the selected freeing function in R4 and R5 without logging credentials.
+          def free_offset(image):
+              needle=struct.pack('<Q',len(original)); hits=[]
+              pos=len(original)
+              while True:
+                  pos=image.find(needle,pos)
+                  if pos<0:break
+                  if pos+18*8<=len(image) and struct.unpack_from('<Q',image,pos+16)[0]==symbols['_end']-base:
+                      hits.append(pos)
+                  pos+=8
+              assert len(hits)==1,'Ambiguous preset'
+              return struct.unpack_from('<Q',image,hits[0]+13*8)[0]
+          assert free_offset((src/'R4.Image').read_bytes())==legacy
+          assert free_offset(patched)==physical
+          assert receipt['r5_memblock_phys_free_patch_sha256']=='d70eabcc6762c1e93606c1dd85d023139e6d80e3208affccf01a49588311f309'
+          abi={'firmware':'S928BXXS6EZL1','bootloader':'S928BXXS4BYH4','r4_image_sha256':sha(src/'R4.Image'),'r5_image_sha256':sha(dest/'Image'),'legacy_api_offset':legacy,'physical_api_offset':physical,'r4_virtual_api_selection_confirmed':True,'r5_physical_api_selection_confirmed':True,'patch_sha256':receipt['r5_memblock_phys_free_patch_sha256'],'linked_original_sha256':sha(src/'Image'),'runtime_boot_tested':False,'bootloop_root_cause_proven':False,'stock_configuration_unchanged':True}
+          (dest/'R5-KPM-MEMBLOCK-ABI.json').write_text(json.dumps(abi,indent=2)+'\n')
+          a=original.find(b'IKCFG_ST'); b=original.find(b'IKCFG_ED',a+8)
+          assert a>=0 and b>a and original[a:b+8] in patched
+          report={'engine':receipt,'original_sha256':sha(src/'Image'),'patched_sha256':sha(dest/'Image'),
+                  'recovered_sha256':sha(root/'Recovered.Image'),'normalized_recovery_matches_original':True,
+                  'native_unpatch_is_byte_exact':True,'native_pac_nop_changes':[],
+                  'prior_pac_instructions_preserved':20,'map_section_size':section,
+                  'map_anchor_offset':start,'map_anchor_size':size,'map_anchor_original_bytes_preserved':True,
+                  'source_kmi_and_crc_gates_required':True,'device_tested':False,
+                  'linked_input_run_id':51228746590,'linked_input_artifact_id':17619942035}
+          (dest/'R10-KPM-IMAGE-AUDIT.json').write_text(json.dumps(report,indent=2)+'\n')
+          for file in ('KPM-ABI-TESTS.json','ENGINE-BUILD.json','source-diff.patch'):shutil.copyfile(engine/file,dest/file)
+          for file in ('r9-abi-regression.json','EZL1-STOCK-ABI.json','R10-ZEROMOUNT-STABILITY.json'):shutil.copyfile(src/file,dest/file)
+          print('PASS: exact original Image recovery; original map bytes and all 20 previously erased PAC instructions preserved.')
+          print('PASS: R5 selects the physical-address freeing API of the exact linked EZL1 kernel. On-device boot remains untested.')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-R5-RAW-KPM-PHYS-ABI-VERIFIED-NOT-FLASHABLE
+          path: ${{ runner.temp }}/r10-pac/candidate/
+          if-no-files-found: error
+          retention-days: 30
