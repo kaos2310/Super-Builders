@@ -1,0 +1,40 @@
+name: R10 pinned KPM bootloop source audit (no flash image)
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-kpm-bootloop-source-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Fetch exact upstream KPM source for static diagnosis only
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-kpm-source-audit"; mkdir -p "$work/report" "$work/upstream"
+          git init -q "$work/upstream"
+          pin=6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678
+          git -C "$work/upstream" fetch --no-tags --depth=1 https://git.nya.shirkneko.top:20003/shirkneko/SukiSU_KernelPatch_patch.git "$pin"
+          git -C "$work/upstream" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$work/upstream" rev-parse HEAD)" = "$pin"
+          git -C "$work/upstream" ls-tree -r --name-only HEAD > "$work/report/files.txt"
+          git -C "$work/upstream" archive HEAD kernel/base kernel/include tools | tar -xf - -C "$work/report"
+          cp features/r10/release/kpm-pac-preserve.patch "$work/report/"
+          git -C "$work/upstream" rev-parse HEAD > "$work/report/PIN.txt"
+          (cd "$work/report" && find kernel/base kernel/include tools -type f -print0 | sort -z | xargs -0 sha256sum > SOURCE-SHA256.txt)
+      - name: Upload source only, not an executable or flash archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-KPM-BOOTLOOP-PINNED-SOURCE-AUDIT-NOT-FLASHABLE
+          path: ${{ runner.temp }}/r10-kpm-source-audit/report/
+          if-no-files-found: error
+          retention-days: 7
