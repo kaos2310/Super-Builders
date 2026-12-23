@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Fail-closed AnyKernel3 packaging from the reviewed linked and KPM Images."""
+from pathlib import Path
+import argparse, gzip, hashlib, json, shutil, zipfile
+PIN="e1e9dce98430c5c6f231f7094a8c7f4ecaf50948"
+FIRMWARE="S928BXXS6EZL1"
+RELEASE="6.1.162-android14-11-34343818-abS928BXXS6EZL1"
+NOVA="0635e35c6e6348f3be3502b1cadc56dfa9684ba5"
+SUSFS="a660a45bb3c41394d62a91b505e003f0ee6c59f5"
+ENGINE="6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678"
+def require(ok,msg):
+    if not ok: raise ValueError(msg)
+def sha(p):
+    with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+def load(p):return json.loads(p.read_text())
+def template_check(template,manifest,script):
+    expected=load(manifest)
+    for name,value in expected.items():
+        p=template/name
+        require(p.is_file() and not p.is_symlink() and sha(p)==value, "AnyKernel3 tool hash differs: "+name)
+    content=script.read_text()
+    for x in ('do.devicecheck=1','device.name1=e3q','device.name2=e3qxeea',
+              '[ "$s928b_pda" = "S928BXXS6EZL1" ]','[ "$s928b_csc" = "EUX" ]',
+              "SM-S928B|SM-S928B/DS)",'block=boot','do.modules=0','do.systemless=0'):
+        require(x in content,"Installer safety invariant missing: "+x)
+    require(content.index('[ "$s928b_csc" = "EUX" ]') < content.index("\nsplit_boot\n"),"Flash guard ordering")
+    require("S928BXXU6EZJB" not in content and "/data/adb/" not in content,"Wrong firmware or persistent module mutation")
+    require('patch_cmdline "kpti=" "kpti=0"' not in content,"KPTI disable forbidden")
+    return expected
+def image_config(path):
+    b=path.read_bytes()
+    require(b[56:60]==b"ARM\x64","Not an ARM64 Image")
+    require(b.count(b"IKCFG_ST")==1,"Embedded configuration missing/duplicated")
+    a=b.index(b"IKCFG_ST")+8;end=b.index(b"IKCFG_ED",a)
+    cfg=gzip.decompress(b[a:end]).decode()
+    for opt in ("KPM","KSU","KSU_SUSFS","KSU_SUSFS_UID_GATED_HIDING",
+                "KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS","KSU_SUSFS_OPEN_REDIRECT",
+                "KSU_SUSFS_SUS_KSTAT_REDIRECT","KSU_SUSFS_UNICODE_FILTER",
+                "KSU_SUSFS_HIDDEN_NAME","ZEROMOUNT","KDP","KDP_CRED","KDP_NS",
+                "RKP","ARM64_PTR_AUTH","ARM64_PTR_AUTH_KERNEL","SECURITY_SELINUX","MODVERSIONS"):
+        require("CONFIG_"+opt+"=y" in cfg.splitlines(),"Final Image config lacks "+opt)
+    require(RELEASE.encode() in b,"Exact kernel release not embedded")
+    return cfg
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("--template",type=Path,required=True)
+    p.add_argument("--manifest",type=Path,required=True)
+    p.add_argument("--script",type=Path,required=True)
+    p.add_argument("--template-only",action="store_true")
+    p.add_argument("--original",type=Path);p.add_argument("--patched",type=Path)
+    p.add_argument("--kpm",type=Path);p.add_argument("--r9",type=Path)
+    p.add_argument("--stock",type=Path);p.add_argument("--symvers",type=Path)
+    p.add_argument("--review",type=Path);p.add_argument("--output",type=Path)
+    a=p.parse_args()
+    expected=template_check(a.template,a.manifest,a.script)
+    if a.template_only:
+        print("PASS: prior AnyKernel3 binary/tool hashes and strict EZL1 boot-only installer guard")
+        return
+    require(all((a.original,a.patched,a.kpm,a.r9,a.stock,a.symvers,a.review,a.output)),
+            "No package: original Image, audited KPM, independent stock ABI and reviewed source parity required")
+    k,r,s,v=map(load,(a.kpm,a.r9,a.stock,a.review))
+    original_hash=sha(a.original);patched_hash=sha(a.patched)
+    require(k.get("r10_image_audited") is True and k.get("firmware")==FIRMWARE,"KPM receipt wrong build")
+    require(k.get("normalized_recovery_matches_original") is True,"KPM normalized recovery failed")
+    require(k.get("original_sha256")==original_hash and k.get("patched_sha256")==patched_hash,"Image hash mismatch")
+    require(k.get("engine",{}).get("sukisu_pin")==NOVA and k.get("engine",{}).get("kernelpatch_pin")==ENGINE,"KPM ABI source pair mismatch")
+    require(k.get("engine",{}).get("secret_handling_sha256")=="9d1beb752fc002af35a4cb50dcb8f1e7d06427160730dcaa4ce35a7752aab6ae","KPM secret-handling proof missing")
+    require(r.get("r9_regression_passed") is True and r.get("missing")==0 and r.get("changed")==0,"R9 ABI regression")
+    require(s.get("stock_abi_passed") is True and s.get("firmware")==FIRMWARE and s.get("csc")=="EUX","Original Stock ABI not passed")
+    require(s.get("linked_symvers_sha256")==sha(a.symvers),"Stock audit is not for this exact linked build")
+    require(v.get("firmware")==FIRMWARE and v.get("nova_pin")==NOVA and v.get("susfs_pin")==SUSFS,"Reviewed source identity mismatch")
+    require(v.get("image_sha256")==patched_hash and v.get("kpm_audit_sha256")==sha(a.kpm)
+            and v.get("stock_audit_sha256")==sha(a.stock),"Review does not bind all current artifacts")
+    require(v.get("zeromount_legacy_abi_validated") is True and v.get("zeromount_validation_evidence"),
+            "Legacy ZeroMount/compat and task_mmu parity still unverified")
+    changes=k.get("native_pac_nop_changes")
+    require(isinstance(changes,list) and len(changes)==k.get("pac_change_count"),"Missing PAC change list")
+    reviews=v.get("pac_changes",[])
+    require(len(changes)==len(reviews),"Every transformed instruction requires specific review")
+    for x,y in zip(changes,reviews):
+        require(all(y.get(key)==x.get(key) for key in ("offset","before","after","linked_functions","linked_vaddr")) and y.get("accepted") is True and bool(y.get("rationale")),
+                "Unreviewed KPM PAC transformation")
+    require(image_config(a.original)==image_config(a.patched),"KPM changed embedded configuration")
+    require(original_hash!=patched_hash,"No KPM transformation")
+    a.output.parent.mkdir(parents=True,exist_ok=True)
+    stage=a.output.parent/"anykernel-stage"
+    require(not stage.exists(),"Stale packaging staging directory")
+    stage.mkdir()
+    for path in expected:
+        dst=stage/path;dst.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(a.template/path,dst)
+    shutil.copy2(a.script,stage/"anykernel.sh")
+    shutil.copy2(a.patched,stage/"Image")
+    for src,name in ((a.kpm,"R10-KPM-IMAGE-AUDIT.json"),(a.r9,"R9-ABI-REGRESSION.json"),
+                     (a.stock,"EZL1-STOCK-ABI.json"),(a.review,"R10-REVIEW.json")):
+        shutil.copy2(src,stage/name)
+    receipt={"model":"SM-S928B","firmware":FIRMWARE,"csc":"EUX","kernel_release":RELEASE,
+             "nova_pin":NOVA,"nova_build":35204,"susfs_pin":SUSFS,"susfs_version":"2.4.0",
+             "kpm_engine_pin":ENGINE,"anykernel3_pin":PIN,"image_sha256":patched_hash,
+             "stock_abi_passed":True,"r9_regression_passed":True,"kpm_static_review_passed":True,
+             "runtime_symbol_switch_supported":False,"device_boot_tested":False,
+             "installer_boot_only":True,"module_settings_changed_by_installer":False}
+    (stage/"FIRMWARE-TARGET.json").write_text(json.dumps(receipt,indent=2)+"\n")
+    with zipfile.ZipFile(a.output,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+        for path in sorted(stage.rglob("*")):
+            if path.is_file():z.write(path,path.relative_to(stage).as_posix())
+    with zipfile.ZipFile(a.output) as z:
+        require(z.testzip() is None,"ZIP CRC check failed")
+        require(hashlib.sha256(z.read("Image")).hexdigest()==patched_hash,"ZIP Image mismatch")
+        require(set(z.namelist())=={x.relative_to(stage).as_posix() for x in stage.rglob("*") if x.is_file()},"ZIP contents differ")
+    (a.output.parent/(a.output.name+".sha256")).write_text(sha(a.output)+"  "+a.output.name+"\n")
+    print("AnyKernel3 ZIP created after all explicit release gates; physical boot not tested")
+if __name__=="__main__":main()
