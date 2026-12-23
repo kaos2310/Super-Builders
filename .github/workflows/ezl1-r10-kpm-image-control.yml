@@ -1,0 +1,98 @@
+name: R10 EZL1 KPM Image transformation control audit
+run-name: SM-S928B EZL1 KPM PAC-preserving compatibility control
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-kpm-image-control.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: f269b2d31779901efe920c3c8a3f00838e35e119
+          path: builder
+          sparse-checkout: android14-6.1/build-helpers/sukisu-kpm-41165
+          persist-credentials: false
+      - name: Materialize exact R9 control and validated Nova KPM engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-kpm-control"
+          mkdir -p "$work/report"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17600142482/zip" > "$work/r9.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17606591803/zip" > "$work/kpm.zip"
+          python3 - "$work" <<'PY'
+          from pathlib import Path
+          import hashlib, json, sys, zipfile
+          root=Path(sys.argv[1])
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          with zipfile.ZipFile(root/"r9.zip") as z:
+              r=json.loads(z.read("verification.json"))
+              assert r["firmware"]=="S928BXXS6EZL1" and r["nova_build"]==35204 and r["susfs"] is False
+              data=z.read("Image")
+              assert sha(data)=="63041fcb8c8618ab73317c769c1afdae0631bed08689883bd3e4319c26df0cb0"
+              (root/"R9-control.Image").write_bytes(data)
+          expected={"kpimg":"29d7ece2b74cd7659c1ab42c9e21fa83655c1f573f9365991cdf0fb5f078c80d",
+                    "kpimg.elf":"9e3ab25b2aed932fae8042c2e7d893ee496170e1b886b2344426d2bcb55d8c5b",
+                    "kptools":"d361b3d7ab93c13307c8b5f95c157c144d093e97c634f0175b83c8c82176aadf"}
+          with zipfile.ZipFile(root/"kpm.zip") as z:
+              e=json.loads(z.read("ENGINE-BUILD.json"))
+              t=json.loads(z.read("KPM-ABI-TESTS.json"))
+              assert e["sukisu_pin"]=="0635e35c6e6348f3be3502b1cadc56dfa9684ba5"
+              assert e["kernelpatch_pin"]=="6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678"
+              assert e["secret_handling_sha256"]=="9d1beb752fc002af35a4cb50dcb8f1e7d06427160730dcaa4ce35a7752aab6ae"
+              assert e["files"]==expected and t["abi_constants_match"] and t["native_functions_tested"]
+              for name,digest in expected.items():
+                  data=z.read(name)
+                  assert sha(data)==digest,name
+                  (root/name).write_bytes(data)
+              (root/"report"/"ENGINE-BUILD.json").write_text(json.dumps(e,indent=2)+"\n")
+              (root/"report"/"KPM-ABI-TESTS.json").write_text(json.dumps(t,indent=2)+"\n")
+          (root/"kptools").chmod(0o755)
+          print("Verified exact artifact inputs and all engine hashes")
+          PY
+      - name: Run existing bounded Image recovery audit against control only
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-kpm-control"
+          python3 - "$work" "$GITHUB_WORKSPACE/builder/android14-6.1/build-helpers/sukisu-kpm-41165/build_and_patch.py" <<'PY'
+          from pathlib import Path
+          import importlib.util, json, shutil, sys
+          root,source=map(Path,sys.argv[1:])
+          spec=importlib.util.spec_from_file_location("kpm_control",source)
+          kpm=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(kpm)
+          scratch=root/"scratch"
+          scratch.mkdir()
+          shutil.copyfile(root/"R9-control.Image",scratch/"Image")
+          receipt=kpm.patch(scratch/"Image",root/"kptools",root/"kpimg",scratch,json.loads((root/"report"/"ENGINE-BUILD.json").read_text()))
+          # Do not publish a modified Image. This is the root-only R9 control,
+          # not an R10 build and not a functional KPM device test.
+          result={"control_artifact":17600142482,"engine_artifact":17606591803,
+                  "normalized_recovery_matches_original":receipt["normalized_recovery_matches_original"],
+                  "original_sha256":receipt["original_sha256"],"patched_sha256":receipt["patched_sha256"],
+                  "pac_change_count":len(receipt["native_pac_nop_changes"]),
+                  "pac_changes":receipt["native_pac_nop_changes"],
+                  "native_unpatch_byte_exact":receipt["native_unpatch_is_byte_exact"],
+                  "r10_final_image_tested":False,"kpm_device_tested":False,"flashable":False}
+          (root/"report"/"KPM-IMAGE-CONTROL.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-KPM-Image-Control-Audit-NOT-FLASHABLE
+          path: ${{ runner.temp }}/r10-kpm-control/report/
+          if-no-files-found: warn
+          retention-days: 30
