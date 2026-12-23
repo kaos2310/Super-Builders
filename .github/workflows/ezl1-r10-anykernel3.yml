@@ -1,0 +1,220 @@
+name: R10 strict EZL1 AnyKernel3 packaging
+run-name: SM-S928B EZL1 R10 strict stock ABI and KPM release gate
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-anykernel3.yml'
+      - 'features/r10/release/release-input.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ezl1-r10-anykernel3-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  template:
+    name: Verify the exact previous AnyKernel3 tooling and strict target guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      have_release_input: ${{ steps.gate.outputs.have_release_input }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Fetch and hash-check the pinned AnyKernel3 template
+        shell: bash
+        run: |
+          set -euo pipefail
+          ak="$RUNNER_TEMP/AnyKernel3"
+          rel="$GITHUB_WORKSPACE/features/r10/release"
+          git init -q "$ak"
+          git -C "$ak" remote add origin https://github.com/WildKernels/AnyKernel3.git
+          git -C "$ak" fetch --no-tags --depth=1 origin e1e9dce98430c5c6f231f7094a8c7f4ecaf50948
+          git -C "$ak" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$ak" rev-parse HEAD)" = e1e9dce98430c5c6f231f7094a8c7f4ecaf50948
+          bash -n "$rel/anykernel.sh"
+          python3 "$rel/package-anykernel.py" --template "$ak" --manifest "$rel/anykernel-template-sha256.json" --script "$rel/anykernel.sh" --template-only
+      - name: Exercise the exact installer guard with mocked Android properties
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$GITHUB_WORKSPACE/features/r10/release/anykernel.sh" <<'PY'
+          from pathlib import Path
+          import os,subprocess,sys
+          s=Path(sys.argv[1]).read_text()
+          a=s.index("s928b_pda=$(getprop")
+          b=s.index("\n# boot install",a)
+          guard=s[a:b]
+          mock='''getprop() {
+            case "$1" in
+              ro.build.PDA) printf "%s" "$MOCK_PDA";;
+              ro.csc.sales_code) printf "%s" "$MOCK_CSC";;
+              ro.product.vendor.model|ro.product.model) printf "%s" "$MOCK_MODEL";;
+            esac
+          }
+          abort() { printf "%s\n" "$1"; exit 91; }
+          ui_print() { :; }
+          '''
+          cases=[("SM-S928B","S928BXXS6EZL1","EUX",0),
+                 ("SM-S928B/DS","S928BXXS6EZL1","EUX",0),
+                 ("SM-S928U","S928BXXS6EZL1","EUX",91),
+                 ("","S928BXXS6EZL1","EUX",91),
+                 ("SM-S928B","S928BXXU6EZJB","EUX",91),
+                 ("SM-S928B","","EUX",91),
+                 ("SM-S928B","S928BXXS6EZL1","DBT",91),
+                 ("SM-S928B","S928BXXS6EZL1","",91)]
+          for model,pda,csc,expected in cases:
+              result=subprocess.run(["bash","-c",mock+guard],env=dict(os.environ,MOCK_MODEL=model,MOCK_PDA=pda,MOCK_CSC=csc))
+              assert result.returncode==expected,(model,pda,csc,result.returncode)
+          print("PASS: 2 matching targets, 6 mismatched or unavailable identity cases rejected")
+          PY
+      - name: Require independent stock and reviewed KPM evidence before ZIP packaging
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-preflight"
+          if [[ -f features/r10/release/release-input.json ]]; then
+            echo "have_release_input=true" >> "$GITHUB_OUTPUT"
+            echo "Release input present; the independent packaging job will validate every artifact." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "have_release_input=false" >> "$GITHUB_OUTPUT"
+            printf '%s\n' 'BLOCKED: No release input with original EZL1 stock evidence and actual linked KPM review. No Image or installer was packaged.' | tee "$RUNNER_TEMP/release-preflight/RELEASE-BLOCKED.txt" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-AnyKernel3-template-preflight-NOT-FLASHABLE
+          path: ${{ runner.temp }}/release-preflight/
+          if-no-files-found: warn
+          retention-days: 30
+  package:
+    name: Verify stock module CRCs and package only the reviewed KPM Image
+    needs: template
+    if: needs.template.outputs.have_release_input == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Retrieve exact immutable Actions artifacts by verified run and digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release"
+          python3 - "$GITHUB_WORKSPACE/features/r10/release/release-input.json" "$RUNNER_TEMP/release" <<'PY'
+          from pathlib import Path,PurePosixPath
+          import hashlib,json,os,shutil,subprocess,sys,zipfile
+          inputs,out=map(Path,sys.argv[1:])
+          spec=json.loads(inputs.read_text())
+          repo=os.environ["GITHUB_REPOSITORY"]
+          def api(path):
+              return json.loads(subprocess.check_output(["gh","api",f"repos/{repo}/{path}"]))
+          def sha(path):
+              with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def run(id,commit):
+              r=api(f"actions/runs/{int(id)}")
+              assert r["status"]=="completed" and r["conclusion"]=="success" and r["head_sha"]==commit
+              assert r["head_branch"]=="codex/ezl1-nova35204-susfs240-full-r10"
+              return r
+          def artifact(id,run_id,commit,name,dest):
+              a=api(f"actions/artifacts/{int(id)}")
+              assert not a["expired"] and a["name"]==name
+              assert a["workflow_run"]["id"]==run_id and a["workflow_run"]["head_sha"]==commit
+              assert a["digest"].startswith("sha256:")
+              with dest.open("wb") as f:subprocess.run(["gh","api",f"repos/{repo}/actions/artifacts/{int(id)}/zip"],stdout=f,check=True)
+              assert "sha256:"+sha(dest)==a["digest"]
+              return a
+          def unique_name(z,name):
+              keys=[x for x in z.namelist() if PurePosixPath(x).name==name and not x.endswith("/")]
+              assert len(keys)==1,(name,keys)
+              return keys[0]
+          def export(z,name,dest):
+              with z.open(unique_name(z,name)) as s,dest.open("wb") as d:shutil.copyfileobj(s,d)
+          build_id=spec["build_run_id"];build_sha=spec["build_head_sha"]
+          run(build_id,build_sha)
+          artifacts=api(f"actions/runs/{int(build_id)}/artifacts?per_page=100")["artifacts"]
+          def get(name,dest):
+              matches=[x for x in artifacts if x["name"]==name]
+              assert len(matches)==1,name
+              artifact(matches[0]["id"],build_id,build_sha,name,dest)
+          get("R10-RAW-LINKED-IMAGE-FOR-VERIFICATION-NOT-FLASHABLE",out/"linked.zip")
+          get("R10-RAW-KPM-IMAGE-FOR-VERIFICATION-NOT-FLASHABLE",out/"kpm.zip")
+          with zipfile.ZipFile(out/"linked.zip") as z:
+              export(z,"Image",out/"Original.Image")
+              export(z,"Module.symvers",out/"Module.symvers")
+          with zipfile.ZipFile(out/"kpm.zip") as z:
+              export(z,"Image",out/"Patched.Image")
+              export(z,"R10-KPM-IMAGE-AUDIT.json",out/"KPM.json")
+              export(z,"r9-abi-regression.json",out/"R9.json")
+          assert sha(out/"Patched.Image")==spec["review"]["image_sha256"]
+          stock_run=spec["stock_run_id"];stock_sha=spec["stock_head_sha"]
+          run(stock_run,stock_sha)
+          a=artifact(spec["stock_artifact_id"],stock_run,stock_sha,"EZL1-original-stock-modules",out/"stock.zip")
+          assert a["digest"]=="sha256:"+spec["stock_artifact_sha256"]
+          with zipfile.ZipFile(out/"stock.zip") as z:
+              export(z,"stock-provenance.json",out/"stock-provenance.json")
+              for item in z.infolist():
+                  path=PurePosixPath(item.filename)
+                  if item.is_dir() or path.name=="stock-provenance.json":continue
+                  assert not path.is_absolute() and ".." not in path.parts
+                  assert (item.external_attr>>16)&0o170000 != 0o120000
+                  assert "modules" in path.parts
+                  rel=path.parts[path.parts.index("modules")+1:]
+                  assert len(rel)>=2 and rel[0] in ("vendor_boot","vendor_dlkm","system_dlkm")
+                  target=out/"modules"/Path(*rel)
+                  assert not target.exists()
+                  target.parent.mkdir(parents=True,exist_ok=True)
+                  with z.open(item) as s,target.open("wb") as d:shutil.copyfileobj(s,d)
+          (out/"review.json").write_text(json.dumps(spec["review"],indent=2)+"\n")
+          print("Exact run provenance, artifact archive digests and audited KPM image hash verified")
+          PY
+      - name: Independently recheck every original stock imported CRC
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zstd
+          rel="$GITHUB_WORKSPACE/features/r10/release"
+          work="$RUNNER_TEMP/release"
+          python3 "$rel/verify-stock-abi.py" --modules "$work/modules" --provenance "$work/stock-provenance.json" --symvers "$work/Module.symvers" --output "$work/EZL1-STOCK-ABI.json"
+      - name: Create full AnyKernel3 ZIP only after all release criteria are met
+        shell: bash
+        run: |
+          set -euo pipefail
+          rel="$GITHUB_WORKSPACE/features/r10/release"
+          work="$RUNNER_TEMP/release"
+          ak="$RUNNER_TEMP/AnyKernel3"
+          git init -q "$ak"
+          git -C "$ak" remote add origin https://github.com/WildKernels/AnyKernel3.git
+          git -C "$ak" fetch --no-tags --depth=1 origin e1e9dce98430c5c6f231f7094a8c7f4ecaf50948
+          git -C "$ak" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$ak" rev-parse HEAD)" = e1e9dce98430c5c6f231f7094a8c7f4ecaf50948
+          zip="$RUNNER_TEMP/final/R10-6.1.162-SukiSU-Nova35204-SUSFS2.4.0-KPM-S928BXXS6EZL1-EUX-AnyKernel3.zip"
+          python3 "$rel/package-anykernel.py" --template "$ak" --manifest "$rel/anykernel-template-sha256.json" --script "$rel/anykernel.sh" --original "$work/Original.Image" --patched "$work/Patched.Image" --kpm "$work/KPM.json" --r9 "$work/R9.json" --stock "$work/EZL1-STOCK-ABI.json" --symvers "$work/Module.symvers" --review "$work/review.json" --output "$zip"
+          unzip -t "$zip"
+      - name: Upload final verified AnyKernel3 ZIP and SHA256
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-S928BXXS6EZL1-EUX-AnyKernel3
+          path: |
+            ${{ runner.temp }}/final/*.zip
+            ${{ runner.temp }}/final/*.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+      - name: Preserve the Stock ABI report even if the gate blocks the package
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-EZL1-release-audit
+          path: ${{ runner.temp }}/release/EZL1-STOCK-ABI.json
+          if-no-files-found: warn
+          retention-days: 30
