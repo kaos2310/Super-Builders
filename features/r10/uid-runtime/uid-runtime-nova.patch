@@ -1,0 +1,43 @@
+diff --git a/kernel/Kconfig b/kernel/Kconfig
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -69,6 +69,18 @@
+ 	  - Allow hiding user-defined uids from syscalls like getpriority/setpriority/ioprio_get/ioprio_set.
+ 	  - Effective on all processes with uid >= 10000.
+ 
++
++config KSU_SUSFS_UID_GATED_HIDING
++	bool "Restrict SUSFS visibility hiding to Android app UIDs"
++	depends on KSU_SUSFS
++	default n
++	help
++	  Additional real-UID gate for SUSFS path/name/map/mount hiding,
++	  metadata, uname and bootconfig spoofing. System app-ids below 10000
++	  bypass hiding in every Android user. Existing SUSFS rules still apply.
++	  Does not change KernelSU authorization, unmount control, OPEN_REDIRECT
++	  UID schemes, global symbol/log suppression or ZeroMount routing.
++	  Local Super-Builders UIDGate-v1 extension; no new userspace ABI.
+ 
+ config KSU_SUSFS_SUS_PATH
+ 	bool "Enable to hide suspicious path"
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -11,6 +11,7 @@
+ #include <linux/thread_info.h>
+ #include <linux/namei.h>
+ #include <linux/susfs.h>
++#include <linux/susfs_runtime.h>
+ #include "uapi/supercall.h"
+ #include "supercall/internal.h"
+ #include "arch.h" // IWYU pragma: keep
+@@ -618,6 +619,9 @@
+ int ksu_handle_susfs_cmd(unsigned int cmd, void __user **arg)
+ {
+     switch (cmd) {
++    case CMD_SUSFS_RUNTIME_GET:
++    case CMD_SUSFS_RUNTIME_SET:
++        return susfs_runtime_handle(cmd, *arg);
+ #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+     case CMD_SUSFS_ADD_SUS_PATH: {
+         return ksu_susfs_dispatch_path_compat(arg, false);
