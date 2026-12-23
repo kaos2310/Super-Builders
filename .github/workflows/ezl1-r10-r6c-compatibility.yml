@@ -1,0 +1,112 @@
+name: R10 R6C EZL1 compatibility and release status
+run-name: R6C linked image / Linux 6.1 ABI / KPM readiness (no runtime)
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-r6c-compatibility.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    name: Compare verified R6C, isolated ABI test and memory protection requirements
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Fetch R6C linked Image, package receipt and R5 audit with fixed digests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/verify/result"
+          cd "$RUNNER_TEMP/verify"
+          fetch_artifact() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" > "$2"
+            printf '%s  %s\n' "$3" "$2" | sha256sum -c
+          }
+          fetch_artifact 17701698146 baseline.zip 4fa0d041c4be5ac78ea65d5658e78333681b95a19ff8276e5241b5bfcbcb73d7
+          fetch_artifact 17700754904 audit.zip b0178e8020d3ea79b50c5eff944391327bfa748fcee9aede3b8742cbcb011651
+          fetch_artifact 17669894415 previous.zip 445fe607b6d0176f9fe0c45f4334b280e1aac443184d6411a85bc56d2a5e16a4
+      - name: Run existing isolated host test against the R6C Image and fixed source revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/verify"
+          fetch() { curl --fail --silent --show-error --location --proto '=https' --retry 3 --connect-timeout 12 --max-time 60 "$1" --output "$2"; }
+          fetch 'https://raw.githubusercontent.com/bushman74/SM-S928B-Kernel/a0b4d20cf92723c7746d3b2fbcd2b042efd20612/kernel_platform/common/kernel/kallsyms.c' kallsyms.c
+          upstream='https://git.nya.shirkneko.top:20003/shirkneko/SukiSU_KernelPatch_patch/raw/commit'
+          for pair in old:6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678 current:79f1460fbdb1607c9dc38ae8a90d0f7f090e8511; do
+            fetch "$upstream/${pair#*:}/kernel/base/start.c" "${pair%:*}.c"
+            fetch "$upstream/${pair#*:}/kernel/base/map.c" "${pair%:*}-map.c"
+          done
+          # Reuse the pinned fixture without changing its test logic or producing a runtime.
+          check="$GITHUB_WORKSPACE/features/r10/release/r6c-check-callback.py"
+          echo "244cb35a5045fe11a93795c3de9d59317a2138af8fcc89f91e7c6812312fe0cf  $check" | sha256sum -c
+          sed -e 's/\<R6B\>/R6C/g' \
+              -e 's/a85690e88a16783ce355718f87dfe2f704a137988ae6012992e33382af176415/8fd583505f156288669e55c190609d767e52b579762b0e8758e5fc363c6e2e54/g' \
+              "$check" > host.py
+          python3 host.py "$PWD" "$PWD/result"
+      - name: Check final config and report unsupported runtime separately from host success
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/verify"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, json, zipfile, re, hashlib, gzip
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          with zipfile.ZipFile('baseline.zip') as binary,zipfile.ZipFile('audit.zip') as checked,zipfile.ZipFile('previous.zip') as previous:
+              img=binary.read('r10-sources/build/arch/arm64/boot/Image')
+              cfg=binary.read('r10-report/linked.config')
+              s=img.index(b'IKCFG_ST\x1f\x8b')+8
+              assert cfg==checked.read('linked.config')==gzip.decompress(img[s:img.index(b'IKCFG_ED',s)])
+              receipt=json.loads(checked.read('R6C-PACKAGING.json'))
+              stock=json.loads(checked.read('EZL1-STOCK-ABI.json'))
+              prior=json.loads(previous.read('KPM.json'))
+              assert prior['original_sha256']!=sha(img) and prior['device_tested'] is False
+              assert receipt['image_sha256']==sha(img) and receipt['revision']=='R6C'
+              assert receipt['mount_fix']['original_vfsmount_used'] and receipt['mount_fix']['host_layout_checks_passed']==6
+              assert not receipt['external_modules_included'] and not receipt['bootloader_update_included']
+              assert receipt['kpm_runtime_engine_included'] is False and receipt['full_release_ready'] is False
+              assert stock['stock_abi_passed'] and stock['linked_symvers_sha256']==sha(binary.read('r10-report/Module.symvers'))
+              assert stock['stock_unique_imports']==5471 and not stock['missing'] and not stock['changed']
+          features=('KPM','STRICT_KERNEL_RWX','STRICT_MODULE_RWX','CFI_CLANG','KDP_NS','RKP','SECURITY_SELINUX','MODVERSIONS','ARM64_PTR_AUTH_KERNEL')
+          final={k:('CONFIG_'+k+'=y').encode() in cfg.splitlines() for k in features}
+          assert all(final.values())
+          host=json.loads(Path('result/callback-compatibility.json').read_text())
+          assert host['host_test_only'] and host['base']=='R6C' and not host['engine_integrated']
+          assert host['fallback_arity_required']==host['fallback_arity_corrected']==4
+          assert host['direct_match_path_passed_before_and_after']
+          # Source comments are review flags only. They are not a CPU register measurement.
+          review={}
+          for name in ('old','current'):
+              code=Path(name+'-map.c').read_bytes()
+              comments=' '.join(re.findall(r'//[^\n]*|/\*.*?\*/',code.decode(),re.S)).lower()
+              review[name]={'sha256':sha(code),'wxn_clear_comment':bool(re.search(r'clear\s+wxn',comments)),
+                            'wxn_restore_todo':bool(re.search(r'todo[^\n]{0,40}restore\s+wxn',comments))}
+          data={'target':receipt['firmware'],'revision':'R6C','config_sha256':sha(cfg),'linked_image_sha256':sha(img),
+                'config_enabled':final,'stock_abi_passed':True,'public_callback_test':host,
+                'same_as_r5_engine_input':False,'memory_protection_review_flags':review,
+                'kpm_runtime_included':False,'kpm_runtime_tested':False,'kpm_release_ready':False,
+                'watchdog_cause_confirmed':False,'flashable_artifact_created':False}
+          Path('result/readiness.json').write_text(json.dumps(data,indent=2)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
+              print('### R6C host compatibility verified. KPM release remains unverified.',file=summary)
+              print('The linked R6C image passes the stock ABI check. The isolated Linux 6.1 callback fixture passed. The R5 review covered another input image. R6C contains the interface only. No engine was run or packaged.',file=summary)
+              for k,v in review.items():
+                  print(f"- {k} source has a WXN restoration TODO: {v['wxn_restore_todo']}. This is a review flag, not a live device measurement.",file=summary)
+              print('A successful audit does not authorize flashing or establish a cause for any prior reset.',file=summary)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R6C-compatibility-review-JSON-only
+          path: ${{ runner.temp }}/verify/result/*.json
+          if-no-files-found: error
+          retention-days: 30
