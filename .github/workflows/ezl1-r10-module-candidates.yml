@@ -1,0 +1,110 @@
+name: R10 ReSuSFS and ZeroMount candidate builds
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-module-candidates.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  module-builds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Download exact previous module baselines and immutable SUSFS source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-modules"; mkdir -p "$work"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15439988110/zip" > "$work/resusfs-base.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15440472746/zip" > "$work/zeromount-base.zip"
+          git init -q "$work/susfs"
+          git -C "$work/susfs" fetch --no-tags --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git a660a45bb3c41394d62a91b505e003f0ee6c59f5
+          git -C "$work/susfs" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/susfs" rev-parse HEAD)" = a660a45bb3c41394d62a91b505e003f0ee6c59f5
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
+        with:
+          ndk-version: r27c
+          add-to-path: false
+      - name: Reproduce uploaded references and cross-compile both private SUSFS CLI copies
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-modules"
+          rel="$GITHUB_WORKSPACE/features/r10/modules"
+          python3 "$rel/module-port.py" --work "$work" --delta "$rel/reference-delta.b64" --source "$work/susfs" --ndk "$ANDROID_NDK_ROOT"
+          cat "$work/REFERENCE-VERIFIED.json"
+          python3 - "$work" <<'PY'
+          import json,sys
+          from pathlib import Path
+          work=Path(sys.argv[1])
+          for k,v in json.loads((work/'output/R10-MODULE-CANDIDATE-REPORT.json').read_text()).items():
+              print(k,'changed source headers:',v['source_header_changes'])
+              assert v['candidate_only'] and v['installer_hard_blocked']
+          PY
+      - name: Verify supported runtime behavior and fail-closed installer with mock states
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-modules"
+          node --input-type=module - "$work" <<'JS'
+          import assert from 'node:assert/strict';
+          import {pathToFileURL} from 'node:url';
+          const root=process.argv[2];
+          const rs=await import(pathToFileURL(root+'/resusfs/webroot/assets/resusfs-runtime.mjs'));
+          const zm=await import(pathToFileURL(root+'/zeromount/webroot/assets/zm-susfs-hub.mjs'));
+          const runtime={protocol:'kaoslab-susfs-runtime',version:1,size:48,supported:7,enabled:7,generation:1};
+          const rsOwner={schema:1,owner:'ReSuSFS',owner_active:true,write_allowed:true,kernel_version:'v2.4.0',runtime};
+          const zmOwner={schema:2,susfs_enabled:true,brene_enabled:true,susfs_effective:true,brene_effective:true,external_owner_active:false};
+          for(const k of ['uid-gating','hidden-name','unicode-filter']){
+              assert.match(rs.runtimeCommand(rsOwner,k,false),/runtime-set/);
+              assert.match(zm.runtimeCommand(k,false,runtime,zmOwner),/susfs-runtime set/);
+          }
+          assert.throws(()=>rs.runtimeCommand(rsOwner,'symbol-hiding',true));
+          assert.throws(()=>zm.runtimeCommand('symbol-hiding',true,runtime,zmOwner));
+          assert.throws(()=>rs.runtimeCommand({...rsOwner,owner_active:false},'uid-gating',true));
+          assert.throws(()=>zm.runtimeCommand('uid-gating',true,runtime,{...zmOwner,external_owner_active:true}));
+          console.log('PASS: runtime supported bits 1/2/4, bit 8 and external ownership refused');
+          JS
+          python3 - "$work" <<'PY'
+          import subprocess,sys
+          from pathlib import Path
+          work=Path(sys.argv[1])
+          for name in ('resusfs','zeromount'):
+              s=(work/name/'customize.sh').read_text()
+              r=subprocess.run(['bash','-c','abort() { echo "$*"; exit 91; }\n'+s],capture_output=True,text=True)
+              assert r.returncode==91 and 'CI candidate only' in r.stdout
+          # Exercise the exact edited RESTORE function in isolation, using
+          # inert mocks; no device commands or filesystem mutation.
+          controller=(work/'resusfs/bin/resusfs-control').read_text()
+          a=controller.index('restore() {');b=controller.index('\nlegacy() {',a)
+          restore=controller[a:b]
+          opts=work/'fixture.options';opts.write_text('uid-gating=1\nhidden-name=0\nunicode-filter=1\nsymbol-hiding=0\n')
+          original=opts.read_bytes()
+          fixture='''OPTIONS="$1"
+          write_allowed() { return 0; }
+          read_runtime() { echo '{"supported":7,"generation":1}'; }
+          number() { case "$2" in supported) echo 7;; generation) echo 1;; esac; }
+          feature_bit() { case "$1" in uid-gating) echo 1;; hidden-name) echo 2;; unicode-filter) echo 4;; symbol-hiding) echo 8;; esac; }
+          runtime_set() { echo "$1:$2:$3"; }
+          '''
+          r=subprocess.run(['bash','-c',fixture+'\n'+restore+'\nrestore runtime','test',str(opts)],capture_output=True,text=True)
+          assert r.returncode==0 and r.stdout.splitlines()==['uid-gating:1:1','hidden-name:0:1','unicode-filter:1:1'],r
+          assert opts.read_bytes()==original
+          print('PASS: unsupported saved symbol option skipped; saved options unchanged; both installers refuse pre-release installation')
+          PY
+          for zip in "$work/output/"*.zip; do unzip -tq "$zip"; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-EZL1-ReSuSFS-ZeroMount-CANDIDATES-NOT-INSTALLABLE
+          path: ${{ runner.temp }}/r10-modules/output/
+          if-no-files-found: error
+          retention-days: 30
