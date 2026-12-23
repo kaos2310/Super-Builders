@@ -331,7 +331,7 @@ jobs:
           p,w,r=map(Path,sys.argv[1:])
           manifest=json.loads((p/"uid-runtime-manifest.json").read_text())
           sha=lambda path: hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
-          assert sha(p/"uid-runtime-manifest.json")=="d97bb1f4ae808efd8c73fabb0908c652bcfe76d6578f18bbaeb210b75980ad32"
+          assert sha(p/"uid-runtime-manifest.json")=="33dac7d20b95b93cf38a8b6620bde22fa224534284df0b8bb6550791476209da"
           assert manifest["runtime_supported_mask"]==7 and manifest["runtime_symbol_switch_supported"] is False
           assert sha(p/"uid-runtime-kernel.patch")=="d20735f35a0c70dea84f80678487afcd9fccadc8ca8b02ea4b4e3576820e654c"
           assert sha(p/"uid-runtime-nova.patch")=="6d073dbba9987ad3bd158c3f11e93fedd0d68fa9e9c032fe35a3ec7c10140afa"
