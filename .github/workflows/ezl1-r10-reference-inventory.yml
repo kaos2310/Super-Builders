@@ -1,0 +1,49 @@
+name: R10 previous feature and firmware evidence inventory
+run-name: SM-S928B EZL1 exact reference feature inventory
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-reference-inventory.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  read-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          sparse-checkout: profile
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: 9ba216c256d3453b47bdff2ff62f05efa05a084b
+          path: reference
+          sparse-checkout: build-center/ci
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: f269b2d31779901efe920c3c8a3f00838e35e119
+          path: recipe
+          sparse-checkout: |
+            android14-6.1/build-helpers
+            android14-6.1/SukiSU-Ultra/patches
+          persist-credentials: false
+      - name: Inventory exact reference features and available stock ABI inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/r10-reference-inventory"
+          mkdir -p "$out"
+          git -C recipe ls-tree -r --name-only HEAD | grep -Ei 'build-helpers/.*(uid.?gate|runtime|firmware|stock.*crc|stock.*sym|gated.hiding|anykernel|baseband|lz4kd)' > "$out/recipe-paths.txt" || true
+          git -C reference ls-tree -r --name-only HEAD | grep -Ei '(build-center/.*(firmware|stock|uid.?gate|runtime|kpm|anykernel|compat|device|e3q)|EZL1)' > "$out/reference-paths.txt" || true
+          git ls-tree -r --name-only HEAD profile | grep -Ei '(firmware|abi|stock|crc|symvers|e3q|verification|config)' > "$out/current-profile-paths.txt" || true
+          cat "$out/"*-paths.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-exact-reference-feature-inventory
+          path: ${{ runner.temp }}/r10-reference-inventory/
+          retention-days: 7
