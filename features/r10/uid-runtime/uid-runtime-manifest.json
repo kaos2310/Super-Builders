@@ -1,0 +1,188 @@
+{
+  "nova": "0635e35c6e6348f3be3502b1cadc56dfa9684ba5",
+  "susfs": "a660a45bb3c41394d62a91b505e003f0ee6c59f5",
+  "source_control_run": 51202934585,
+  "runtime_supported_mask": 7,
+  "runtime_symbol_switch_supported": false,
+  "roots_unchanged": true,
+  "uidgate_source_scopes": [
+    [
+      "fs/susfs.c",
+      "susfs_check_unicode_bypass"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_is_hidden_name"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_is_hidden_ino"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_is_inode_sus_path"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_is_inode_sus_kstat"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_sus_kstat_spoof_generic_fillattr"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_sus_kstat_spoof_show_map_vma"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_sus_kstat_spoof_vfs_statfs"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_sus_kstat_spoof_inotify_fdinfo"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_sus_kstat_spoof_proc_fd_seq_show"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_spoof_uname"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_get_enabled_features"
+    ],
+    [
+      "fs/proc_namespace.c",
+      "susfs_show_vfsmnt"
+    ],
+    [
+      "fs/proc_namespace.c",
+      "susfs_show_mountinfo"
+    ],
+    [
+      "fs/proc_namespace.c",
+      "susfs_show_vfsstat"
+    ],
+    [
+      "fs/proc/bootconfig.c",
+      "boot_config_proc_show"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_is_current_app_uid"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_is_current_proc_umounted"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_is_current_proc_umounted_app"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_is_current_proc_no_su"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_set_current_proc_umounted"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_clear_current_proc_umounted"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_is_current_proc_umounted_for_zygote_next"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_set_current_proc_umounted_for_zygote_next"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_clear_current_proc_umounted_for_zygote_next"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_set_current_proc_no_su"
+    ],
+    [
+      "include/linux/susfs_def.h",
+      "susfs_clear_current_proc_no_su"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_open_redirect_spoof_do_sys_openat"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_open_redirect_spoof_vfs_readlink"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_open_redirect_spoof_do_proc_readlink"
+    ],
+    [
+      "fs/susfs.c",
+      "susfs_open_redirect_spoof_show_map_vma_srcu"
+    ]
+  ],
+  "files": {
+    "kernel/fs/notify/fdinfo.c": {
+      "before": "83c9fec98657179e8ef0b19f367a0f2a61ac622effdce5715d045be9b9f3e156",
+      "after": "eb0f64af5dd0968f0e9a624e8a6513a640e8b555d1b67c9ba3cbfc6b8fa84aa3"
+    },
+    "kernel/fs/proc/bootconfig.c": {
+      "before": "0d233377a32d00feb60c9fa489d0c3284387aaa4b6fcad6e66a1b7c65b8cb1e1",
+      "after": "e6a4738ceab4496761e3015aa1c7f834aaf337c8f09c4a31635e0c3e14c8bb24"
+    },
+    "kernel/fs/proc/fd.c": {
+      "before": "8acbc3803a8fe435599be81f752beb0adcaad23d09f892c9b6bad0b523576293",
+      "after": "2eb23d50120c7c621d35e293bdd088dc1e8f173e6f48a52af514ea2e4f94d90b"
+    },
+    "kernel/fs/proc_namespace.c": {
+      "before": "bf0bb94f9b1f23e9425ed07af7df253d3051e4eaf30dc07bb6be2dc80c13e0d9",
+      "after": "89a7516268963820ac7f3faf4f41a4a7e9f38d8a4cd7c429033b89159ad523a3"
+    },
+    "kernel/fs/statfs.c": {
+      "before": "7e931b437a3f9db79253d29bd4a1623fa0982c8cebaa85b97a85d053b93b2de0",
+      "after": "c2a466d73030b8aceb3a11617771d68d3c649f1ee52ed8edf8ea42d9de9e8283"
+    },
+    "kernel/fs/susfs.c": {
+      "before": "6066eb702c6775c4f57c866f9fae7a28e8680254e97fdc8867b9424039c0db01",
+      "after": "0e9cb865c13e3edf77a9be1a58dff22e6c2fdc2f28d81253d7e8ca28705968f5"
+    },
+    "kernel/fs/susfs_runtime_impl.h": {
+      "before": null,
+      "after": "c6802d42524532d6ee0ea0075a0a6e0e6b1f688d718eed61cab643444f1ecb4b"
+    },
+    "kernel/include/linux/susfs_def.h": {
+      "before": "85cbd8734c2234d8199592da10ff8c44c905a6c5ed1eb3c81d552306286ed4fa",
+      "after": "97b6a07f4fac31a317f72684f582bdb39915f61118c5ed5522bf28ae421277da"
+    },
+    "kernel/include/linux/susfs_runtime.h": {
+      "before": null,
+      "after": "b9ae46a089d440f2a706fd49f089bec0dccc94f6289ee6c0b4d074cb5c25194a"
+    },
+    "kernel/include/linux/susfs_runtime_abi.h": {
+      "before": null,
+      "after": "4b03c50e564c2791d610e5d94f0480627819cff7934bf80578197d4bbd807a0c"
+    },
+    "kernel/include/linux/susfs_uid_gate.h": {
+      "before": null,
+      "after": "8746aec9bba8786ef663794fb8bbe2738d098f37f579aa25ec419546d607c4d8"
+    },
+    "nova/kernel/Kconfig": {
+      "before": "23fccf91d24ee1040eb2164d988bcd14e69b1f44e1b5ff569090314a23538a3a",
+      "after": "8035e657582e16ecb28f9a714c9bb7bf10e0df6a22769c1e2b505ff67b716b77"
+    },
+    "nova/kernel/supercall/dispatch.c": {
+      "before": "4de69a81faaf7c4f7171636037051682a6fc594e4ab16531cd554b76f41ddc0f",
+      "after": "83a5ab212e9beec7620b9d53a2da95a29292a07fe45ed00315970383a2241304"
+    }
+  }
+}
