@@ -63,7 +63,7 @@ def historical_imports(data):
         req(x<len(names) and b'\0' in names[x:],'section name bounds');return names[x:].split(b'\0',1)[0].decode('ascii')
     labels=[label(x[0]) for x in secs];req('.modinfo' in labels and '__versions' in labels,'no modversion metadata')
     vermagic=[x.decode('ascii').split('=',1)[1] for x in payload(labels.index('.modinfo')).split(b'\0') if x.startswith(b'vermagic=')];req(len(vermagic)==1,'ambiguous vermagic')
-    table=payload(labels.index('__versions'));req(len(table)>0 and len(table)%64==0,'bad CRC table length')
+    table=payload(labels.index('__versions'));req(len(table)>0 and len(table)%64==0,f'bad CRC table length: {len(table)} bytes')
     imports={}
     for i in range(0,len(table),64):
         crc=struct.unpack_from('<Q',table,i)[0];raw=table[i+8:i+64];req(crc<=0xffffffff and b'\0' in raw,'CRC value or name bounds')
@@ -121,7 +121,7 @@ def module_checks(outer, linked, work, abi):
     req(set(results)=={'ReSuSFS','meta-zeromount'},'both module candidates are required')
     return results
 
-def fixtures(ex,work):
+def fixtures(ex,abi,work):
     def failure(fn):
         try:fn()
         except (RuntimeError, ValueError, AssertionError, struct.error): return True
@@ -136,7 +136,21 @@ def fixtures(ex,work):
     bad_cpio=failure(lambda:ex.extract_newc(cpio('../test.ko',b'bad',0o100644)+cpio('TRAILER!!!',b'',0),dst))
     boot=work/'boot-fixture.img';image=('Linux version '+ex.RELEASE+' synthetic\n').encode();header=bytearray(4096);header[:8]=b'ANDROID!';struct.pack_into('<I',header,8,len(image));struct.pack_into('<I',header,40,4);boot.write_bytes(header+image)
     good_boot=ex.boot_release(boot)==ex.RELEASE;boot.write_bytes(header+image.replace(b'EZL1',b'EZJB'));bad_boot=failure(lambda:ex.boot_release(boot))
-    return {'synthetic_odin_valid':good_odin,'synthetic_odin_corrupt_rejected':bad_odin,'synthetic_cpio_valid':good_cpio,'synthetic_cpio_traversal_rejected':bad_cpio,'synthetic_boot_identity_valid':good_boot,'synthetic_wrong_boot_identity_rejected':bad_boot}
+    # A minimal, non-executable AArch64 ET_REL fixture tests the exact stock ELF reader.
+    def elf_fixture(versions):
+        names=b'\0.shstrtab\0.modinfo\0__versions\0.strtab\0.symtab\0'
+        sections=[(0,b'',0,0,0),(3,names,1,0,0),(1,('vermagic='+ex.RELEASE+' SMP preempt mod_unload modversions aarch64\0').encode(),11,0,0),(1,versions,20,0,0),(3,b'\0',31,0,0),(2,bytes(24),39,4,24)]
+        e=bytearray(64);e[:16]=b'\x7fELF\x02\x01\x01'+bytes(9);struct.pack_into('<HHI',e,16,1,183,1);rows=[]
+        for kind,b,no,link,entry in sections:
+            if not kind:rows.append(bytes(64));continue
+            e+=bytes((-len(e))%8);offset=len(e);e+=b
+            rows.append(struct.pack('<IIQQQQIIQQ',no,kind,0,0,offset,len(b),link,0,8,entry))
+        e+=bytes((-len(e))%8);offset=len(e);e+=b''.join(rows);struct.pack_into('<Q',e,40,offset);struct.pack_into('<HHHHHH',e,52,64,0,0,64,len(rows),1);return bytes(e)
+    ko=work/'fixture.ko';versions=struct.pack('<Q56s',0x12345678,b'module_layout');ko.write_bytes(elf_fixture(versions))
+    good_elf=abi.read_module(ko)[0]=={'module_layout':0x12345678}
+    ko.write_bytes(elf_fixture(versions[:-1]));bad_size=failure(lambda:abi.read_module(ko))
+    ko.write_bytes(elf_fixture(struct.pack('<Q56s',0x100000000,b'module_layout')));bad_crc=failure(lambda:abi.read_module(ko))
+    return {'synthetic_odin_valid':good_odin,'synthetic_odin_corrupt_rejected':bad_odin,'synthetic_cpio_valid':good_cpio,'synthetic_cpio_traversal_rejected':bad_cpio,'synthetic_boot_identity_valid':good_boot,'synthetic_wrong_boot_identity_rejected':bad_boot,'synthetic_elf_crc_valid':good_elf,'synthetic_elf_bad_size_rejected':bad_size,'synthetic_elf_crc_out_of_range_rejected':bad_crc}
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--work',type=Path,required=True);p.add_argument('--release',type=Path,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args();out=a.output;out.mkdir(parents=True,exist_ok=True)
@@ -146,7 +160,7 @@ def main():
     with zipfile.ZipFile(a.work/'linked.zip') as z:
         names=[n for n in z.namelist() if normalize(n)=='Module.symvers'];req(len(names)==1,'linked symbol table not unique');linked=a.work/'Module.symvers';linked.write_bytes(z.read(names[0]))
     report={'test_mode':'read-only candidate artifacts and synthetic parser fixtures; NOT a physical device test','stock_abi_passed':False,'device_boot_tested':False}
-    report['source']=source_checks(source);report['modules']=module_checks(modules,linked,a.work,abi);report['synthetic_parser_tests']=fixtures(ex,a.work)
+    report['source']=source_checks(source);report['modules']=module_checks(modules,linked,a.work,abi);report['synthetic_parser_tests']=fixtures(ex,abi,a.work)
     report['all_parser_fixtures_passed']=all(report['synthetic_parser_tests'].values());report['release_ready']=False
     (out/'R10-REMAINING-CHECKS.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps({'source':report['source'],'synthetic_parser_tests':report['synthetic_parser_tests'],'module_summary':{k:{'checksum_files_verified':v['checksum_files_verified'],'native_elf_count':len(v['native_binary_inventory']),'lkm_count':len(v['lkm_inventory']),'lkm_failed':sum(not x['linked_crc_only_passed'] for x in v['lkm_inventory'])} for k,v in report['modules'].items()}},indent=2))
