@@ -1,5 +1,5 @@
 name: EZL1 ordinary kernel feature validation
-run-name: SM-S928B EZL1 R6D / network, memory and filesystem build / non-flashable
+run-name: SM-S928B EZL1 R6D / Baseband Guard, network, memory and filesystem build / non-flashable
 on:
   push:
     branches:
@@ -94,6 +94,21 @@ jobs:
           p.write_text(s.replace(anchor,anchor+'obj-$(CONFIG_CRYPTO_LZ4K) += lz4k.o\nobj-$(CONFIG_CRYPTO_LZ4KD) += lz4kd.o\n'))
           PY
           sha256sum --check "$RUNNER_TEMP/unchanged.sha256"
+      - name: Restore Baseband Guard from the reference revision using native LSM registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/r10-sources/common"
+          grep -q '^#define DEFINE_LSM(lsm)' include/linux/lsm_hooks.h
+          git init -q security/baseband-guard
+          git -C security/baseband-guard remote add origin https://github.com/vc-teahouse/Baseband-guard
+          git -C security/baseband-guard fetch --no-tags origin 48d9fdea643bcb41d204541400e9d8656b97a54f
+          git -C security/baseband-guard checkout -q --detach FETCH_HEAD
+          test "$(git -C security/baseband-guard rev-parse HEAD)" = "48d9fdea643bcb41d204541400e9d8656b97a54f"
+          printf '\nobj-$(CONFIG_BBG) += baseband-guard/\n' >> security/Makefile
+          printf '\nsource "security/baseband-guard/Kconfig"\n' >> security/Kconfig
+          grep -qx 'config BBG' security/baseband-guard/Kconfig
+          echo "48d9fdea643bcb41d204541400e9d8656b97a54f" > "$RUNNER_TEMP/r10-report/baseband-guard-revision.txt"
       - name: Configure platform and verify all reference Droidspaces settings
         shell: bash
         run: |
@@ -121,7 +136,17 @@ jobs:
           config=("$common/scripts/config" --file "$work/build/.config")
           "${config[@]}" -d KSU -d KPM -d KSU_SUSFS -d ZEROMOUNT -d LTO_NONE -e LTO_CLANG_THIN -e RANDOMIZE_KSTACK_OFFSET_DEFAULT
           "${config[@]}" -e TCP_CONG_BBR -e TCP_CONG_BBR3 -d DEFAULT_CUBIC -e DEFAULT_BBR3 -e FUSE_WATCHDOG -e NTSYNC
-          "${config[@]}" -e CRYPTO_LZ4K -e CRYPTO_LZ4KD -e CRYPTO_LZ4K_OPLUS -e CRYPTO_LZ4HC -e CRYPTO_842 -m ZRAM -m ZSMALLOC -e ZRAM_MEMORY_TRACKING
+          "${config[@]}" -e CRYPTO_LZ4K -e CRYPTO_LZ4KD -e CRYPTO_LZ4K_OPLUS -e CRYPTO_LZ4HC -e CRYPTO_842 -m ZRAM -m ZSMALLOC -e ZRAM_MEMORY_TRACKING -e ZSMALLOC_STAT
+          "${config[@]}" -e BBG -d BBG_BLOCK_BOOT -d BBG_BLOCK_RECOVERY
+          python3 - "$work/build/.config" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          s=p.read_text()
+          current='CONFIG_LSM="landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf"'
+          assert s.count(current)==1
+          p.write_text(s.replace(current,current.replace('lockdown,','lockdown,baseband_guard,')))
+          PY
           make "${args[@]}" olddefconfig 2>&1 | tee "$report/configure.log"
           cp "$work/build/.config" "$report/linked.config"
           python3 - "$report" <<'PY'
@@ -133,11 +158,13 @@ jobs:
           req='SYSCTL UTS_NS PROC_FS SYSFS SECCOMP SECCOMP_FILTER CGROUP_BPF BPF BPF_SYSCALL EPOLL SIGNALFD UNIX98_PTYS BLK_DEV_LOOP EXT4_FS FUSE_FS OVERLAY_FS TUN VETH BRIDGE IP_NF_NAT IP_NF_TARGET_MASQUERADE IP6_NF_MANGLE IPV6_MULTIPLE_TABLES IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES NF_NAT_REDIRECT NETFILTER_XT_TARGET_MASQUERADE NETFILTER_XT_TARGET_TCPMSS NF_CT_NETLINK IKCONFIG IKCONFIG_PROC'.split()
           goals='SYSVIPC POSIX_MQUEUE IPC_NS PID_NS DEVTMPFS NETFILTER_XT_MATCH_ADDRTYPE USER_NS IP6_NF_NAT IP6_NF_TARGET_MASQUERADE IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT NETFILTER_XT_TARGET_LOG NETFILTER_XT_MATCH_RECENT IP_SET IP_SET_HASH_IP IP_SET_HASH_NET NETFILTER_XT_SET TMPFS_POSIX_ACL TMPFS_XATTR NAMESPACES NET_NS CGROUPS MEMCG TMPFS NETFILTER NETFILTER_ADVANCED NETFILTER_XTABLES NF_CONNTRACK NF_NAT IPV6 IP_NF_IPTABLES IP_NF_FILTER IP6_NF_IPTABLES IP6_NF_FILTER'.split()
           off='CFS_BANDWIDTH CGROUP_PIDS'.split()
-          ordinary='TCP_CONG_BBR TCP_CONG_BBR3 DEFAULT_BBR3 NTSYNC FUSE_WATCHDOG CRYPTO_LZ4K CRYPTO_LZ4KD CRYPTO_LZ4K_OPLUS CRYPTO_LZ4HC CRYPTO_842 ZRAM_MEMORY_TRACKING ZRAM_WRITEBACK ZRAM_RAMPLUS ZRAM_PERF_STAT RANDOMIZE_KSTACK_OFFSET_DEFAULT LTO_CLANG_THIN GUNYAH WIREGUARD'.split()
+          ordinary='TCP_CONG_BBR TCP_CONG_BBR3 DEFAULT_BBR3 NTSYNC FUSE_WATCHDOG CRYPTO_LZ4K CRYPTO_LZ4KD CRYPTO_LZ4K_OPLUS CRYPTO_LZ4HC CRYPTO_842 ZRAM_MEMORY_TRACKING ZRAM_WRITEBACK ZRAM_RAMPLUS ZRAM_PERF_STAT ZSMALLOC_STAT BBG RANDOMIZE_KSTACK_OFFSET_DEFAULT LTO_CLANG_THIN GUNYAH WIREGUARD'.split()
           keep='SECURITY_SELINUX SECURITY_DEFEX KDP KDP_NS KDP_CRED RKP ARM64_PTR_AUTH_KERNEL CFI_CLANG MODVERSIONS MODULE_SIG STRICT_KERNEL_RWX STRICT_MODULE_RWX KASAN_HW_TAGS KFENCE UBSAN'.split()
           want={k:'y' for k in req+goals+ordinary+keep}
           want.update({k:'n' for k in off+'KSU KPM KSU_SUSFS ZEROMOUNT'.split()})
           want.update(ZRAM='m',ZSMALLOC='m',DEFAULT_TCP_CONG='"bbr3"')
+          assert get('LSM').strip('"').split(',')=='landlock,lockdown,baseband_guard,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf'.split(',')
+          assert get('BBG_BLOCK_BOOT')==get('BBG_BLOCK_RECOVERY')=='n'
           diff={k:[v,get(k)] for k,v in want.items() if get(k)!=v}
           r={'droidspaces_prerequisites':len(req),'droidspaces_settings':len(goals+off),'values':{k:get(k) for k in want},'mismatch':diff,'flashable':False,'device_boot_verified':False}
           (d/'profile.json').write_text(json.dumps(r,indent=2)+'\n')
@@ -150,7 +177,10 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/r10-sources"
           export PATH="$work/clang/bin:$work/kernel-tools/bin:$PATH"
-          make -C "$work/common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE" -j"$(nproc)" -k drivers/misc/ntsync.o net/ipv4/tcp_bbr3.o net/ipv4/tcp_plb.o crypto/lz4k.o crypto/lz4kd.o lib/lz4k/ lib/lz4kd/ lib/lz4k_oplus/ fs/fuse/ 2>&1 | tee "$RUNNER_TEMP/r10-report/components.log"
+          make -C "$work/common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE" -j"$(nproc)" scripts/selinux/genheaders/
+          mkdir -p "$work/build/security/selinux"
+          "$work/build/scripts/selinux/genheaders/genheaders" "$work/build/security/selinux/flask.h" "$work/build/security/selinux/av_permissions.h"
+          make -C "$work/common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE" -j"$(nproc)" -k security/baseband-guard/ drivers/misc/ntsync.o net/ipv4/tcp_bbr3.o net/ipv4/tcp_plb.o crypto/lz4k.o crypto/lz4kd.o lib/lz4k/ lib/lz4kd/ lib/lz4k_oplus/ fs/fuse/ 2>&1 | tee "$RUNNER_TEMP/r10-report/components.log"
       - name: Link ARM64 Image and build the module symbol manifest
         id: linked_image
         shell: bash
