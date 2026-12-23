@@ -1,0 +1,75 @@
+name: R10 ZeroMount native module source provenance review
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-zeromount-lkm-source.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  source-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: f269b2d31779901efe920c3c8a3f00838e35e119
+          path: builder-review
+          persist-credentials: false
+      - name: Review supplied artifacts for native LKM source and reproducible build recipe (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-lkm-review"; mkdir -p "$work/report"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17615892252/zip" > "$work/modules.zip"
+          echo "a7d11e8ff451df493f33b67b8e65624353f510cfde857ed9bef868159feafce7  $work/modules.zip" | sha256sum -c
+          git -C "$GITHUB_WORKSPACE" ls-tree -r --name-only HEAD > "$work/current-tree.txt"
+          git -C "$GITHUB_WORKSPACE/builder-review" ls-tree -r --name-only HEAD > "$work/builder-tree.txt"
+          python3 - "$work" <<'PY'
+          import hashlib,io,json,re,struct,sys,zipfile
+          from pathlib import Path,PurePosixPath
+          root=Path(sys.argv[1])
+          with zipfile.ZipFile(root/'modules.zip') as z:
+              candidates=[n for n in z.namelist() if PurePosixPath(n).name.startswith('ZeroMount-') and n.endswith('.zip')]
+              assert len(candidates)==1
+              data=z.read(candidates[0])
+          with zipfile.ZipFile(io.BytesIO(data)) as z:
+              assert z.testzip() is None
+              files={n:z.read(n) for n in z.namelist() if not n.endswith('/')}
+          bundle_sources=[]; source_candidates=[]; reference_paths=[]
+          def inspect(name,blob,depth):
+              n=PurePosixPath(name).name.lower()
+              if n.endswith(('.c','.h','.s','.rs','.cpp')) or n in ('makefile','kbuild','cmakelists.txt'):
+                  bundle_sources.append(name)
+                  if re.search(r'nuke|zeromount|lkm',name,re.I):source_candidates.append(name)
+              if depth<2 and n.endswith('.zip') and blob.startswith(b'PK\x03\x04'):
+                  with zipfile.ZipFile(io.BytesIO(blob)) as sub:
+                      assert sum(x.file_size for x in sub.infolist())<250000000
+                      for i in sub.infolist():
+                          if not i.is_dir():inspect(name+'!/'+i.filename,sub.read(i),depth+1)
+              if n.endswith(('.sh','.md','.txt','.prop','.json','.mjs')) and len(blob)<2000000:
+                  t=blob.decode('utf-8',errors='ignore')
+                  if re.search(r'nuke-android14-6\.1|nuke-android|lkm/',t,re.I):reference_paths.append(name)
+          for n,b in files.items():inspect(n,b,0)
+          git_candidates={}
+          for tree in ('current-tree.txt','builder-tree.txt'):
+              git_candidates[tree]=[n for n in (root/tree).read_text().splitlines() if re.search(r'nuke|zero.?mount|/lkm/',n,re.I) and re.search(r'\.(?:c|h|rs|patch|sh|ya?ml)$|(?:Makefile|Kbuild)$',n,re.I)]
+          report={'target':'S928BXXS6EZL1','module_bundle_sha256':hashlib.sha256(data).hexdigest(),'bundled_source_files':bundle_sources,'potential_lkm_source_candidates_in_bundle':source_candidates,'scripts_or_documents_referencing_lkm':reference_paths,'potential_repo_source_candidates':git_candidates,'matching_lkm_source_verified':False,'native_lkm_rebuilt':False,'native_lkm_compatible':False,'note':'No binary is executed or loaded. Candidate paths are not proof of source provenance or build reproducibility.'}
+          (root/'report/R10-LKM-SOURCE-REVIEW.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps({k:v if not isinstance(v,list) else len(v) for k,v in report.items()},indent=2))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-LKM-source-provenance-review-NOT-INSTALLABLE
+          path: ${{ runner.temp }}/r10-lkm-review/report/
+          if-no-files-found: warn
+          retention-days: 30
