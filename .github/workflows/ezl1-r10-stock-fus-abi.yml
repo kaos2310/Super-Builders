@@ -1,0 +1,95 @@
+name: R10 original Samsung EZL1 firmware and strict Stock ABI
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-stock-fus-abi.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: r10-ezl1-stock-fus-abi
+  cancel-in-progress: false
+jobs:
+  stock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Fetch and verify exact R10 linked symbol table
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-stock"; mkdir -p "$work"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17612550148/zip" > "$work/linked.zip"
+          echo "1c2a9d4f1d94c73661e47b129aa791343a2425b7a7811893438e63f62b77a7a3  $work/linked.zip" | sha256sum -c
+          python3 - "$work" <<'PY'
+          import zipfile,shutil,sys
+          from pathlib import Path,PurePosixPath
+          root=Path(sys.argv[1])
+          with zipfile.ZipFile(root/'linked.zip') as z:
+              hits=[n for n in z.namelist() if PurePosixPath(n).name=='Module.symvers'];assert len(hits)==1
+              with z.open(hits[0]) as src,(root/'Module.symvers').open('wb') as dst:shutil.copyfileobj(src,dst)
+          (root/'linked.zip').unlink()
+          PY
+      - name: Install stock-image readers and pinned Samsung download client
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends lz4 zstd android-sdk-libsparse-utils erofs-utils e2fsprogs
+          work="$RUNNER_TEMP/r10-stock"; cd "$work"
+          curl -fsSL --retry 2 https://github.com/topjohnwu/samloader-rs/releases/download/3.0.0/samloader-v3.0.0-linux-x86_64.zip -o client.zip
+          echo 'da8517eaef5934df3717c76c6b4e383b269b145e1adece43674eb93097ab769e  client.zip' | sha256sum -c
+          unzip -q client.zip samloader
+          chmod 0755 samloader
+          test "$(./samloader --version)" = 'samloader 3.0.0'
+          df -h "$RUNNER_TEMP"
+          # Avoid starting the large download without room for encrypted/decrypted data.
+          test "$(df --output=avail -B1 "$RUNNER_TEMP" | tail -1)" -gt 55000000000
+      - name: Download exact firmware from Samsung FUS (no account or device identity)
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-stock"; cd "$work"
+          version='S928BXXS6EZL1/S928BOXM6EZL1/S928BXXS6EZL1/S928BXXS6EZL1'
+          ./samloader check-update --model SM-S928B --region EUX | tee samsung-versions.txt
+          grep -Fx "$version" samsung-versions.txt
+          ./samloader download --model SM-S928B --region EUX --version "$version" --threads 4 --no-extract --out-file "$work/stock.zip"
+          test -s "$work/stock.zip"
+          df -h "$RUNNER_TEMP"
+      - name: Verify original Odin checksum and extract stock modules without mounting or modifying firmware
+        id: extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-stock"
+          python3 "$GITHUB_WORKSPACE/features/r10/release/extract-stock-abi.py" --archive "$work/stock.zip" --work "$work/extract" --output "$work/original"
+      - name: Independently compare every original stock imported CRC against linked R10 Image
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-stock"
+          python3 "$GITHUB_WORKSPACE/features/r10/release/verify-stock-abi.py" --modules "$work/original/modules" --provenance "$work/original/stock-provenance.json" --symvers "$work/Module.symvers" --output "$work/EZL1-STOCK-ABI.json"
+      - name: Preserve exact original stock modules and provenance, including if CRC gate fails
+        if: always() && steps.extract.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: EZL1-original-stock-modules
+          path: ${{ runner.temp }}/r10-stock/original/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Preserve independent ABI audit report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: EZL1-original-stock-ABI-audit
+          path: ${{ runner.temp }}/r10-stock/EZL1-STOCK-ABI.json
+          if-no-files-found: warn
+          retention-days: 30
