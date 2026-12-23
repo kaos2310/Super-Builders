@@ -1,0 +1,53 @@
+name: R10 module no-LKM provenance and manager ABI review
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-module-nolkm-review.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fetch exact upstream source metadata without running project scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-mod-review"; mkdir -p "$work/report"
+          git init -q "$work/zm"
+          git -C "$work/zm" fetch --no-tags --depth=1 https://github.com/Enginex0/zeromount.git c3cb7ffdf749f2441928ec47798615a4c79fab65
+          git -C "$work/zm" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/zm" rev-parse HEAD)" = c3cb7ffdf749f2441928ec47798615a4c79fab65
+          git init -q "$work/nova"
+          git -C "$work/nova" fetch --no-tags --depth=1 https://git.nya.shirkneko.top:20003/shirkneko/SukiSU 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+          git -C "$work/nova" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/nova" rev-parse HEAD)" = 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+          python3 - "$work" <<'PY'
+          from pathlib import Path
+          import json,re,sys
+          root=Path(sys.argv[1])
+          def scan(path,tokens):
+              results={}
+              for f in path.rglob('*'):
+                  if not f.is_file() or '.git' in f.parts or f.suffix not in ('.rs','.sh','.toml','.c','.h'):continue
+                  if f.stat().st_size>4000000:continue
+                  text=f.read_text(errors='ignore')
+                  found={token:len(re.findall(re.escape(token),text,re.I)) for token in tokens if token.lower() in text.lower()}
+                  if found:results[f.relative_to(path).as_posix()]=found
+              return results
+          result={'zeromount_upstream_pin':'c3cb7ffdf749f2441928ec47798615a4c79fab65','nova_pin':'0635e35c6e6348f3be3502b1cadc56dfa9684ba5','native_lkm_source_markers':scan(root/'zm'/'src',['insmod','finit_module','lkm/','nuke-android','.ko','MODULE_DIR']),'manager_environment_markers':scan(root/'nova',['KSU_KERNEL_VER_CODE','KSU_VER_CODE','KSU_SUKISU','BOOTMODE']),'source_executed':False,'native_binary_rebuilt':False,'device_tested':False}
+          (root/'report/MODULE-NOLKM-SOURCE-REVIEW.json').write_text(json.dumps(result,indent=2)+'\n')
+          print('Read-only upstream source and manager environment inventory recorded.')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-module-no-LKM-source-review
+          path: ${{ runner.temp }}/r10-mod-review/report/
+          if-no-files-found: warn
+          retention-days: 30
