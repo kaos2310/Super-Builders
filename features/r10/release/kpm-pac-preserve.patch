@@ -1,0 +1,144 @@
+diff --git a/kernel/base/setup1.S b/kernel/base/setup1.S
+--- a/kernel/base/setup1.S
++++ b/kernel/base/setup1.S
+@@ -144,10 +144,9 @@
+ 
+     // backup map area
+     // memcpy(start_preset.map_backup, kernel_pa + setup_preset.map_offset, backup_len)
+-    // backup_len = max(map section size, setup_preset.map_max_size): the
+-    // backup must cover every byte kptools NOP-synced (map_max_size) as well
+-    // as the map section copy itself, so restore_map can rebuild the exact
+-    // original anchor region.
++    // backup_len = max(map section size, setup_preset.map_max_size).
++    // Host tools preserve the original map anchor bytes, including PAC;
++    // backup occurs before map_prepare overwrites the temporary region.
+     adrp x13, _map_end
+     add x13, x13, :lo12:_map_end
+     adrp x14, _map_start
+diff --git a/kernel/base/start.c b/kernel/base/start.c
+--- a/kernel/base/start.c
++++ b/kernel/base/start.c
+@@ -528,12 +528,17 @@
+     uint64_t end = start + start_preset.map_backup_len;
+     log_boot("Restore: %llx, %llx\n", start, end);
+ 
+-    for (uint64_t i = start; i < align_ceil(end, page_size); i += page_size) {
++    // An anchor is 16-byte aligned, not necessarily page aligned.
++    // Change only one page's permissions at a time; never restore bytes
++    // across a page boundary while the neighboring page is read-only.
++    for (uint64_t i = align_floor(start, page_size); i < end; i += page_size) {
++        uint64_t first = i < start ? start : i;
++        uint64_t last = i + page_size < end ? i + page_size : end;
+         uint64_t *pte = pgtable_entry_kernel(i);
+         uint64_t orig = *pte;
+         *pte = (orig | PTE_DBM) & ~PTE_RDONLY;
+         flush_tlb_kernel_page(i);
+-        for (uint64_t j = i; j >= start && j < end && j < i + page_size; j += 8) {
++        for (uint64_t j = first; j < last; j += 8) {
+             *(uint64_t *)j = *(uint64_t *)(start_preset.map_backup + (j - start));
+         }
+         *pte = orig;
+diff --git a/tools/patch.c b/tools/patch.c
+--- a/tools/patch.c
++++ b/tools/patch.c
+@@ -818,16 +818,16 @@
+     setup->map_max_size = map_max_size;
+     tools_logi("map_start: 0x%x, max_size: 0x%x\n", map_start, map_max_size);
+ 
+-    int sync_start = map_start;
+-    int sync_size = map_max_size * 2;
+-    if (sync_start + sync_size > ori_kimg_len) {
+-        sync_size = ori_kimg_len - sync_start;
+-    }
+-    if (sync_size > 0) {
+-        memcpy(out_kernel_file.kimg + sync_start, kallsym_kimg + sync_start, sync_size);
+-        tools_logi("Synced NOP modifications from kallsym_kimg to output file (offset: 0x%x, size: 0x%x)\n",
+-                   sync_start, sync_size);
+-    }
++    // Never copy kallsyms analysis-buffer mutations to the live Image.
++    // The temporary map area must contain original bytes for start_prepare.
++    if (map_start < 0 || map_max_size <= 0 ||
++        map_max_size > ori_kimg_len || map_start > ori_kimg_len - map_max_size ||
++        memcmp(out_kernel_file.kimg + map_start, pimg.kimg + map_start, map_max_size)) {
++        tools_loge_exit("map anchor original-byte check failed\n");
++    }
++    tools_logi("Preserved original map anchor bytes (offset: 0x%x, size: 0x%x)\n",
++               map_start, map_max_size);
++
+ 
+     const char *symbol_lookup_anchor_name = 0;
+     setup->sprintf_offset = get_usable_symbol_offset_try(&kallsym, kallsym_kimg, ori_kimg_len, "sprintf");
+diff --git a/tools/symbol.c b/tools/symbol.c
+--- a/tools/symbol.c
++++ b/tools/symbol.c
+@@ -178,61 +178,16 @@
+ #else
+     int32_t hole_size = MAP_MAX_SIZE;
+ #endif
+-    if (!is_gki){
+-        // For non-GKI kernels, we can directly use the area starting from a cold text symbol for mapping.
+-        *map_start = align_ceil(addr, 16);
+-        *max_size = hole_size;
+-        return;
+-    }
+-    *map_start = align_floor(addr, 16);
++    // The mapping area is overwritten temporarily during early boot.
++    // Preserve the original live kernel instructions, including PAC/AUT.
++    // start_prepare backs up the real Image bytes before map_prepare
++    // overwrites this area; restore_map restores those same bytes.
++    *map_start = is_gki ? align_floor(addr, 16) : align_ceil(addr, 16);
+     *max_size = hole_size;
+-
+-#define NOP 0xD503201F
+-#define PAC 0xd503233f
+-#define AUT 0xd50323bf
+-#define PAC_MASK 0xFFFFFD1F
+-#define PAC_PATTERN 0xD503211F
+-
+-    uint32_t pos = 0;
+-    uint32_t count = 0;
+-    uint32_t asmbit = sizeof(uint32_t);
+-    bool is_first_pac = false;
+-    for (uint32_t i = 0; i < *max_size; i += asmbit) {
+-        uint32_t insn = *(uint32_t *)(image_buf + addr + i);
+-        if (!is_first_pac && insn == PAC && i < asmbit * 5) {
+-            is_first_pac = true;
+-        }
+-        if ((insn & 0xFFFFFD1F) == 0xD503211F) {
+-            pos = i;
+-            count++;
+-            *(uint32_t *)(image_buf + addr + pos) = NOP;
+-        }
+-    }
+-
+-    if (!is_first_pac) {
+-        tools_logi("no first pac instruction found \n");
+-    }
+-
+-    if (count % 2 != 0) {
+-        tools_logi("pac verify not pair  pos: %x  count: %d\n", pos, count);
+-
+-        uint32_t second_pos = 0;
+-        for (uint32_t j = *max_size; j < *max_size * 2; j += asmbit) {
+-            uint32_t insn = *(uint32_t *)(image_buf + addr + j);
+-            if ((insn & 0xFFFFFD1F) == 0xD503211F) {
+-                second_pos = j;
+-                break;
+-            }
+-        }
+-        tools_logi("second_pos: %x \n", second_pos);
+-        *(uint32_t *)(image_buf + addr + second_pos) = NOP;
+-    }
+-
+-#undef NOP
+-#undef PAC
+-#undef AUT
+-#undef PAC_MASK
+-#undef PAC_PATTERN
++    if (*map_start < 0 || *max_size <= 0 || *max_size > imglen ||
++        *map_start > imglen - *max_size) {
++        tools_loge_exit("map anchor outside kernel Image\n");
++    }
+ }
+ 
+ int fillin_map_symbol(kallsym_t *kallsym, char *img_buf, map_symbol_t *symbol, int32_t target_is_be)
