@@ -1,0 +1,50 @@
+name: R10 Samsung firmware availability check
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-samsung-fus-query.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  query:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch pinned Samsung firmware client and verify publisher asset digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-fus"; mkdir -p "$work"; cd "$work"
+          curl -fsSL --retry 2 https://api.github.com/repos/topjohnwu/samloader-rs/releases/tags/3.0.0 > release.json
+          python3 - <<'PY'
+          import json,re,subprocess
+          from pathlib import Path
+          import hashlib
+          r=json.loads(Path('release.json').read_text())
+          assert r['tag_name']=='3.0.0' and not r['draft'] and not r['prerelease']
+          a=[x for x in r['assets'] if re.fullmatch(r'samloader-v3\.0\.0-linux-x86_64\.zip',x['name'])]
+          assert len(a)==1,[(x['name'],x.get('digest')) for x in r['assets']]
+          a=a[0];url=a['browser_download_url'];digest=a.get('digest','')
+          assert url.startswith('https://github.com/topjohnwu/samloader-rs/releases/download/3.0.0/') and re.fullmatch('sha256:[0-9a-f]{64}',digest)
+          subprocess.run(['curl','-fsSL','--retry','2',url,'-o','client.zip'],check=True)
+          assert 'sha256:'+hashlib.sha256(Path('client.zip').read_bytes()).hexdigest()==digest
+          print('Pinned client digest:',digest)
+          PY
+          unzip -q client.zip samloader
+          chmod 0755 samloader
+          ./samloader --version
+          ./samloader check-update --help
+          ./samloader download --help
+          df -h "$RUNNER_TEMP"
+      - name: Query official Samsung firmware service without credentials or fake device identifiers
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/r10-fus"
+          ./samloader check-update --model SM-S928B --region EUX | tee samsung-versions.txt
+          grep -F 'S928BXXS6EZL1' samsung-versions.txt
+          grep -F 'S928BOXM6EZL1' samsung-versions.txt
+          echo 'Exact target present in Samsung firmware update metadata.'
