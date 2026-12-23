@@ -1,0 +1,215 @@
+name: EZL1 ordinary kernel feature validation
+run-name: SM-S928B EZL1 R6D / network, memory and filesystem build / non-flashable
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-eux-r6d-ordinary.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compile:
+    name: Verify the EZL1 platform kernel against the stock modules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SAMSUNG_PIN: a0b4d20cf92723c7746d3b2fbcd2b042efd20612
+      TARGET_RELEASE: 6.1.162-android14-11-34343818-abS928BXXS6EZL1
+      PERF_REV: ef2fff764581f30d066ad77bf9a311cbbec82da9
+      COMP_REV: 4ee085a39e3c95e44c9cac7af040e83bf926e6fa
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: 877cffe4d9165f69bcc83bcf998fbdb48fe7c641
+          persist-credentials: false
+      - name: Fetch Samsung platform and restore the R6C mount correction
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          mkdir -p "$work" "$report"
+          git init -q "$work/samsung"
+          git -C "$work/samsung" remote add origin https://github.com/bushman74/SM-S928B-Kernel.git
+          git -C "$work/samsung" sparse-checkout set kernel_platform/common
+          git -C "$work/samsung" fetch --filter=blob:none --depth=1 origin "$SAMSUNG_PIN"
+          git -C "$work/samsung" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/samsung" rev-parse HEAD)" = "$SAMSUNG_PIN"
+          mv "$work/samsung/kernel_platform/common" "$work/common"
+          common="$work/common"
+          profile="$GITHUB_WORKSPACE/profile"
+          install -m 0644 "$profile/samsung-ezl1-gki-certificates.pem" "$common/certs/samsung-ezl1-gki-certificates.pem"
+          cd "$common"
+          # The stock build does not use any third-party root driver or init hooks.
+          git apply --exclude=drivers/Kconfig --exclude=drivers/Makefile --exclude=fs/read_write.c --exclude=fs/stat.c "$profile/samsung-ezl1.patch"
+          patch="$GITHUB_WORKSPACE/features/r10/gunyah-ezl1.patch"
+          echo "ce675b3066bffc47e8bc7d416719ab740796867535687be82ede6a58ec7b234f  $patch" | sha256sum --check
+          git apply "$patch"
+          python3 "$GITHUB_WORKSPACE/features/r10/release/r6c-mount-check.py" "$common" "$report"
+      - name: Port Android 14 TCP BBRv3 and NTSYNC alongside existing BBR
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/r10-sources/common"
+          apply_verified() {
+            local src="$1" digest="$2" tmp="$RUNNER_TEMP/${1##*/}"
+            curl --fail --silent --show-error --location --retry 4 --max-time 120 "https://raw.githubusercontent.com/WildKernels/kernel_patches/$PERF_REV/common/$src" -o "$tmp"
+            echo "$digest  $tmp" | sha256sum --check
+            git apply --check "$tmp"
+            git apply "$tmp"
+          }
+          apply_verified bbrv3/0001-net-tcp-backport-BBRv3-to-android14-6.1.patch 4d7a1272df8d12d727729903227a91b207b66740291f709594de79fddacdd429
+          apply_verified ntsync/ntsync_base.patch 3f43fff167ecbfdd4ef01321db41e042e33db01b2c645c7d8e01bb4abf1ccdd3
+          apply_verified ntsync/ntsync_compat_android14-6.1.patch e03598f2e1f669e697957fb940be2248fd36171d2235468497bdd8cdbfde1e8e
+      - name: Port additional codecs, keeping the Samsung zRAM driver and module loader intact
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          cd "$work/common"
+          sha256sum drivers/block/zram/{Kconfig,zcomp.c,zram_drv.c} kernel/module/main.c > "$RUNNER_TEMP/unchanged.sha256"
+          git init -q "$work/codec"
+          git -C "$work/codec" remote add origin https://github.com/SukiSU-Nova/SukiSU_patch.git
+          git -C "$work/codec" sparse-checkout set other/zram/lz4k other/zram/lz4k_oplus other/zram/zram_patch/6.1
+          git -C "$work/codec" fetch --depth=1 origin "$COMP_REV"
+          git -C "$work/codec" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/codec" rev-parse HEAD)" = "$COMP_REV"
+          z="$work/codec/other/zram"
+          echo "707f2e1ef690999aed90d4bc520bb5f4d650e0a12b3b5a11629313a220c8ba46  $z/zram_patch/6.1/lz4kd.patch" | sha256sum --check
+          echo "1c8f0f0cbcd43ee961f9355451e05b1498e9169422274d7a831fa62109a3617c  $z/zram_patch/6.1/lz4k_oplus.patch" | sha256sum --check
+          cp -r "$z/lz4k/lib/lz4k" "$z/lz4k/lib/lz4kd" "$z/lz4k_oplus" lib/
+          cp "$z/lz4k/crypto/"lz4k{,d}.c crypto/
+          cp "$z/lz4k/include/linux/"lz4k{,d}.h include/linux/
+          git apply --whitespace=fix --include='lib/*' --include='crypto/Kconfig' "$z/zram_patch/6.1/lz4kd.patch"
+          git apply --whitespace=fix --include='lib/*' "$z/zram_patch/6.1/lz4k_oplus.patch"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('crypto/Makefile')
+          s=p.read_text()
+          anchor='obj-$(CONFIG_CRYPTO_LZ4) += lz4.o\n'
+          assert s.count(anchor)==1 and 'CONFIG_CRYPTO_LZ4K' not in s
+          p.write_text(s.replace(anchor,anchor+'obj-$(CONFIG_CRYPTO_LZ4K) += lz4k.o\nobj-$(CONFIG_CRYPTO_LZ4KD) += lz4kd.o\n'))
+          PY
+          sha256sum --check "$RUNNER_TEMP/unchanged.sha256"
+      - name: Configure platform and verify all reference Droidspaces settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          profile="$GITHUB_WORKSPACE/profile"
+          report="$RUNNER_TEMP/r10-report"
+          common="$work/common"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libelf-dev libssl-dev flex bison bc dwarves
+          fetch_tools() {
+            local url=$1 destination=$2
+            mkdir -p "$destination"
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors --connect-timeout 20 --max-time 600 "$url" | tar -xz -C "$destination"
+          }
+          fetch_tools "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/382db94fa9597402b69e252c36bf9902cc283b82/clang-r487747c.tar.gz" "$work/clang"
+          fetch_tools "https://android.googlesource.com/kernel/prebuilts/build-tools/+archive/e905be252a53d20c52bd9e59df3ff8fdd46b9eab/linux-x86.tar.gz" "$work/kernel-tools"
+          export PATH="$work/clang/bin:$work/kernel-tools/bin:$PATH"
+          mkdir -p "$work/build"
+          cp "$profile/kernel.config" "$work/build/.config"
+          cp "$profile/abi_symbollist.raw" "$work/build/abi_symbollist.raw"
+          grep -qx gh_rm_get_vmid "$work/build/abi_symbollist.raw" || printf 'gh_rm_get_vmid\n' >> "$work/build/abi_symbollist.raw"
+          LC_ALL=C sort -u "$work/build/abi_symbollist.raw" -o "$work/build/abi_symbollist.raw"
+          args=(-C "$common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE")
+          config=("$common/scripts/config" --file "$work/build/.config")
+          "${config[@]}" -d KSU -d KPM -d KSU_SUSFS -d ZEROMOUNT -d LTO_NONE -e LTO_CLANG_THIN -e RANDOMIZE_KSTACK_OFFSET_DEFAULT
+          "${config[@]}" -e TCP_CONG_BBR -e TCP_CONG_BBR3 -d DEFAULT_CUBIC -e DEFAULT_BBR3 -e FUSE_WATCHDOG -e NTSYNC
+          "${config[@]}" -e CRYPTO_LZ4K -e CRYPTO_LZ4KD -e CRYPTO_LZ4K_OPLUS -e CRYPTO_LZ4HC -e CRYPTO_842 -m ZRAM -m ZSMALLOC -e ZRAM_MEMORY_TRACKING
+          make "${args[@]}" olddefconfig 2>&1 | tee "$report/configure.log"
+          cp "$work/build/.config" "$report/linked.config"
+          python3 - "$report" <<'PY'
+          import json,sys
+          from pathlib import Path
+          d=Path(sys.argv[1])
+          cfg=dict(s.split('=',1) for s in (d/'linked.config').read_text().splitlines() if s.startswith('CONFIG_'))
+          def get(k): return cfg.get('CONFIG_'+k,'n')
+          req='SYSCTL UTS_NS PROC_FS SYSFS SECCOMP SECCOMP_FILTER CGROUP_BPF BPF BPF_SYSCALL EPOLL SIGNALFD UNIX98_PTYS BLK_DEV_LOOP EXT4_FS FUSE_FS OVERLAY_FS TUN VETH BRIDGE IP_NF_NAT IP_NF_TARGET_MASQUERADE IP6_NF_MANGLE IPV6_MULTIPLE_TABLES IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES NF_NAT_REDIRECT NETFILTER_XT_TARGET_MASQUERADE NETFILTER_XT_TARGET_TCPMSS NF_CT_NETLINK IKCONFIG IKCONFIG_PROC'.split()
+          goals='SYSVIPC POSIX_MQUEUE IPC_NS PID_NS DEVTMPFS NETFILTER_XT_MATCH_ADDRTYPE USER_NS IP6_NF_NAT IP6_NF_TARGET_MASQUERADE IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT NETFILTER_XT_TARGET_LOG NETFILTER_XT_MATCH_RECENT IP_SET IP_SET_HASH_IP IP_SET_HASH_NET NETFILTER_XT_SET TMPFS_POSIX_ACL TMPFS_XATTR NAMESPACES NET_NS CGROUPS MEMCG TMPFS NETFILTER NETFILTER_ADVANCED NETFILTER_XTABLES NF_CONNTRACK NF_NAT IPV6 IP_NF_IPTABLES IP_NF_FILTER IP6_NF_IPTABLES IP6_NF_FILTER'.split()
+          off='CFS_BANDWIDTH CGROUP_PIDS'.split()
+          ordinary='TCP_CONG_BBR TCP_CONG_BBR3 DEFAULT_BBR3 NTSYNC FUSE_WATCHDOG CRYPTO_LZ4K CRYPTO_LZ4KD CRYPTO_LZ4K_OPLUS CRYPTO_LZ4HC CRYPTO_842 ZRAM_MEMORY_TRACKING ZRAM_WRITEBACK ZRAM_RAMPLUS ZRAM_PERF_STAT RANDOMIZE_KSTACK_OFFSET_DEFAULT LTO_CLANG_THIN GUNYAH WIREGUARD'.split()
+          keep='SECURITY_SELINUX SECURITY_DEFEX KDP KDP_NS KDP_CRED RKP ARM64_PTR_AUTH_KERNEL CFI_CLANG MODVERSIONS MODULE_SIG STRICT_KERNEL_RWX STRICT_MODULE_RWX KASAN_HW_TAGS KFENCE UBSAN'.split()
+          want={k:'y' for k in req+goals+ordinary+keep}
+          want.update({k:'n' for k in off+'KSU KPM KSU_SUSFS ZEROMOUNT'.split()})
+          want.update(ZRAM='m',ZSMALLOC='m',DEFAULT_TCP_CONG='"bbr3"')
+          diff={k:[v,get(k)] for k,v in want.items() if get(k)!=v}
+          r={'droidspaces_prerequisites':len(req),'droidspaces_settings':len(goals+off),'values':{k:get(k) for k in want},'mismatch':diff,'flashable':False,'device_boot_verified':False}
+          (d/'profile.json').write_text(json.dumps(r,indent=2)+'\n')
+          print('Unexpected settings:',diff)
+          assert not diff and len(req)==31 and len(goals+off)==36
+          PY
+      - name: Compile the changed drivers and TCP files
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          export PATH="$work/clang/bin:$work/kernel-tools/bin:$PATH"
+          make -C "$work/common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE" -j"$(nproc)" -k drivers/misc/ntsync.o net/ipv4/tcp_bbr3.o net/ipv4/tcp_plb.o crypto/lz4k.o crypto/lz4kd.o lib/lz4k/ lib/lz4kd/ lib/lz4k_oplus/ fs/fuse/ 2>&1 | tee "$RUNNER_TEMP/r10-report/components.log"
+      - name: Link ARM64 Image and build the module symbol manifest
+        id: linked_image
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          export PATH="$work/clang/bin:$work/kernel-tools/bin:$PATH"
+          make -C "$work/common" O="$work/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 KERNELRELEASE="$TARGET_RELEASE" -j"$(nproc)" Image modules 2>&1 | tee "$report/build.log"
+          cp "$work/build/Module.symvers" "$report/"
+          sha256sum "$work/build/arch/arm64/boot/Image" > "$report/image.sha256"
+          cmp "$work/build/.config" "$report/linked.config"
+      - name: Recompare exact independently extracted original EZL1 modules against the platform Image
+        id: stock_abi
+        if: always() && steps.linked_image.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-sources"
+          report="$RUNNER_TEMP/r10-report"
+          mkdir -p "$work/stock"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17619001426/zip" > "$work/stock/stock.zip"
+          echo "6b2e1cad868b026a5b63ce2aefff5ddf7872bdda3cc8d0f147933863899c49db  $work/stock/stock.zip" | sha256sum -c
+          python3 - "$work/stock" <<'PYCODE'
+          from pathlib import Path,PurePosixPath
+          import sys,shutil,zipfile
+          root=Path(sys.argv[1])
+          with zipfile.ZipFile(root/'stock.zip') as z:
+              for f in z.infolist():
+                  if f.is_dir():continue
+                  p=PurePosixPath(f.filename)
+                  assert not p.is_absolute() and '..' not in p.parts and (f.external_attr>>16)&0o170000!=0o120000
+                  if p.name=='stock-provenance.json':target=root/p.name
+                  else:
+                      assert 'modules' in p.parts
+                      target=root/'modules'/Path(*p.parts[p.parts.index('modules')+1:])
+                  assert not target.exists()
+                  target.parent.mkdir(parents=True,exist_ok=True)
+                  with z.open(f) as a,target.open('wb') as b:shutil.copyfileobj(a,b)
+          PYCODE
+          sudo apt-get install -y --no-install-recommends zstd
+          python3 "$GITHUB_WORKSPACE/features/r10/release/verify-stock-abi.py" --modules "$work/stock/modules" --provenance "$work/stock/stock-provenance.json" --symvers "$work/build/Module.symvers" --output "$report/EZL1-STOCK-ABI.json"
+      - name: Collect non-flashable platform kernel after stock ABI verification
+        if: success() && steps.stock_abi.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R6D-EZL1-ARM64-PLATFORM-NONFLASHABLE
+          path: |
+            ${{ runner.temp }}/r10-sources/build/arch/arm64/boot/Image
+            ${{ runner.temp }}/r10-sources/build/System.map
+          if-no-files-found: error
+          retention-days: 30
+      - name: Record compatibility evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R6D-EZL1-PLATFORM-REPORT
+          path: ${{ runner.temp }}/r10-report/
+          if-no-files-found: warn
+          retention-days: 30
