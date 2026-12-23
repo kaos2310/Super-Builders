@@ -1,0 +1,50 @@
+name: EZL1 public iterator ABI compatibility test
+run-name: R10 EZL1 KPM callback compatibility / isolated host test
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-callback-review.yml'
+      - 'features/r10/release/r6c-check-callback.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  public-iterator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Fetch R6B linked reference with exact digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/callback/src"
+          cd "$RUNNER_TEMP/callback/src"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17677524103/zip" > baseline.zip
+          echo '6ecdffa4d3eaa0902ad3b77cc5995566a51940da1b5ff06f51329e7bf89c1bd4  baseline.zip' | sha256sum -c
+      - name: Obtain and compare pinned callback definitions without loading any modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/callback/src"
+          fetch() { curl --fail --silent --show-error --location --retry 3 --connect-timeout 12 --max-time 60 "$1" --output "$2"; }
+          fetch 'https://raw.githubusercontent.com/bushman74/SM-S928B-Kernel/a0b4d20cf92723c7746d3b2fbcd2b042efd20612/kernel_platform/common/kernel/kallsyms.c' kallsyms.c
+          upstream='https://git.nya.shirkneko.top:20003/shirkneko/SukiSU_KernelPatch_patch/raw/commit'
+          fetch "$upstream/6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678/kernel/base/start.c" old.c
+          fetch "$upstream/79f1460fbdb1607c9dc38ae8a90d0f7f090e8511/kernel/base/start.c" current.c
+          python3 "$GITHUB_WORKSPACE/features/r10/release/r6c-check-callback.py" "$PWD" "$RUNNER_TEMP/callback/result"
+          echo '### EZL1 public match iterator' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Verified Linux 6.1.162 compatibility of the public fallback in a host fixture. No kernel module loaded. This test does not establish a boot fix or a working runtime.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-6.1-public-iterator-ABI-test-NOT-FLASHABLE
+          path: ${{ runner.temp }}/callback/result/
+          if-no-files-found: error
+          retention-days: 30
