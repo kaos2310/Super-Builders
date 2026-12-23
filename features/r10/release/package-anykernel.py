@@ -60,8 +60,21 @@ def main():
             "No package: original Image, audited KPM, independent stock ABI and reviewed source parity required")
     k,r,s,v=map(load,(a.kpm,a.r9,a.stock,a.review))
     original_hash=sha(a.original);patched_hash=sha(a.patched)
-    require(k.get("r10_image_audited") is True and k.get("firmware")==FIRMWARE,"KPM receipt wrong build")
-    require(k.get("normalized_recovery_matches_original") is True,"KPM normalized recovery failed")
+    require(k.get("linked_input_run_id") and k.get("linked_input_artifact_id"),"KPM receipt lacks exact linked input provenance")
+    require(k.get("normalized_recovery_matches_original") is True
+            and k.get("native_unpatch_is_byte_exact") is True
+            and k.get("recovered_sha256")==original_hash,"KPM exact recovery failed")
+    require(k.get("engine",{}).get("pac_preservation_source_patch_sha256")=="485a45f76a2b5636946a42ed37be4410702bb174ec7369eca531a2cda39ca9ba",
+            "KPM original-instruction preservation source proof missing")
+    require(k.get("map_anchor_original_bytes_preserved") is True and k.get("prior_pac_instructions_preserved")==20,
+            "KPM original map or prior PAC bytes were not preserved")
+    start=k.get("map_anchor_offset");size=k.get("map_anchor_size");section=k.get("map_section_size")
+    require(isinstance(start,int) and start>=0 and start%16==0 and size==0x1000
+            and isinstance(section,int) and 0<section<=size and start+size<=a.original.stat().st_size,
+            "Invalid KPM map region or section size")
+    with a.original.open("rb") as f,a.patched.open("rb") as g:
+        f.seek(start);g.seek(start)
+        require(f.read(size)==g.read(size),"KPM map anchor bytes differ from linked Image")
     require(k.get("original_sha256")==original_hash and k.get("patched_sha256")==patched_hash,"Image hash mismatch")
     require(k.get("engine",{}).get("sukisu_pin")==NOVA and k.get("engine",{}).get("kernelpatch_pin")==ENGINE,"KPM ABI source pair mismatch")
     require(k.get("engine",{}).get("secret_handling_sha256")=="9d1beb752fc002af35a4cb50dcb8f1e7d06427160730dcaa4ce35a7752aab6ae","KPM secret-handling proof missing")
@@ -73,13 +86,8 @@ def main():
             and v.get("stock_audit_sha256")==sha(a.stock),"Review does not bind all current artifacts")
     require(v.get("zeromount_legacy_abi_validated") is True and v.get("zeromount_validation_evidence"),
             "Legacy ZeroMount/compat and task_mmu parity still unverified")
-    changes=k.get("native_pac_nop_changes")
-    require(isinstance(changes,list) and len(changes)==k.get("pac_change_count"),"Missing PAC change list")
-    reviews=v.get("pac_changes",[])
-    require(len(changes)==len(reviews),"Every transformed instruction requires specific review")
-    for x,y in zip(changes,reviews):
-        require(all(y.get(key)==x.get(key) for key in ("offset","before","after","linked_functions","linked_vaddr")) and y.get("accepted") is True and bool(y.get("rationale")),
-                "Unreviewed KPM PAC transformation")
+    require(k.get("native_pac_nop_changes")==[] and v.get("pac_changes",[])==[],
+            "Permanent PAC transformations refused")
     require(image_config(a.original)==image_config(a.patched),"KPM changed embedded configuration")
     require(original_hash!=patched_hash,"No KPM transformation")
     a.output.parent.mkdir(parents=True,exist_ok=True)
@@ -96,7 +104,7 @@ def main():
         shutil.copy2(src,stage/name)
     receipt={"model":"SM-S928B","firmware":FIRMWARE,"csc":"EUX","kernel_release":RELEASE,
              "nova_pin":NOVA,"nova_build":35204,"susfs_pin":SUSFS,"susfs_version":"2.4.0",
-             "kpm_engine_pin":ENGINE,"anykernel3_pin":PIN,"image_sha256":patched_hash,
+             "kpm_engine_pin":ENGINE,"kpm_pac_source_patch_sha256":k["engine"]["pac_preservation_source_patch_sha256"],"anykernel3_pin":PIN,"image_sha256":patched_hash,
              "stock_abi_passed":True,"r9_regression_passed":True,"kpm_static_review_passed":True,
              "runtime_symbol_switch_supported":False,"device_boot_tested":False,
              "installer_boot_only":True,"module_settings_changed_by_installer":False}
