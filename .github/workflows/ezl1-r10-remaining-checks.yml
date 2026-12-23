@@ -1,0 +1,52 @@
+name: R10 remaining native and artifact release checks
+run-name: SM-S928B EZL1 R10 remaining native and artifact release checks
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-remaining-checks.yml'
+      - 'features/r10/release/remaining-checks.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: r10-ezl1-remaining-native-checks
+  cancel-in-progress: false
+jobs:
+  remaining:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Fetch and hash-verify the three immutable candidate artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-remaining"; mkdir -p "$work/report"; cd "$work"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17618067377/zip" > source.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17615892252/zip" > modules.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17612550148/zip" > linked.zip
+          sha256sum -c <<'CHECKS'
+          490e5f05a2803d194c2aed023cae619c5697264da35523c161b436806517b6e1  source.zip
+          a7d11e8ff451df493f33b67b8e65624353f510cfde857ed9bef868159feafce7  modules.zip
+          1c2a9d4f1d94c73661e47b129aa791343a2425b7a7811893438e63f62b77a7a3  linked.zip
+          CHECKS
+      - name: Independently recheck source parity, native module import CRCs, ZIPs, and parser fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/features/r10/release/remaining-checks.py" --work "$RUNNER_TEMP/r10-remaining" --release "$GITHUB_WORKSPACE/features/r10/release" --output "$RUNNER_TEMP/r10-remaining/report" 2>&1 | tee "$RUNNER_TEMP/r10-remaining/report/checks.log"
+      - name: Preserve independent review even if a release gate fails
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-remaining-checks-NOT-FLASHABLE
+          path: ${{ runner.temp }}/r10-remaining/report/
+          if-no-files-found: error
+          retention-days: 30
