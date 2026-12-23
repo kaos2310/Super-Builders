@@ -153,8 +153,8 @@
       "after": "c2a466d73030b8aceb3a11617771d68d3c649f1ee52ed8edf8ea42d9de9e8283"
     },
     "kernel/fs/susfs.c": {
-      "before": "6066eb702c6775c4f57c866f9fae7a28e8680254e97fdc8867b9424039c0db01",
-      "after": "0e9cb865c13e3edf77a9be1a58dff22e6c2fdc2f28d81253d7e8ca28705968f5"
+      "before": "df09f9a8666d0c43900fbd0b1b61dc05e518262d79d9f3419c4ca40fb8625b41",
+      "after": "9379a29709963d44211baccd30cf44784d47acad4becae7ee16e37aa68950673"
     },
     "kernel/fs/susfs_runtime_impl.h": {
       "before": null,
@@ -184,5 +184,7 @@
       "before": "4de69a81faaf7c4f7171636037051682a6fc594e4ab16531cd554b76f41ddc0f",
       "after": "83a5ab212e9beec7620b9d53a2da95a29292a07fe45ed00315970383a2241304"
     }
-  }
+  },
+  "exact_source_snapshot_run": 51206515200,
+  "exact_source_snapshot_artifact": 17609898506
 }
