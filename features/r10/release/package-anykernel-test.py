@@ -62,8 +62,12 @@ def main():
       'external_modules_included':False,'legacy_lkm_included':False,'runtime_symbol_switch_supported':False,'device_boot_tested':False,
       'scope':'explicitly authorized kernel-only test ZIP, not the complete release','test_build':True,'full_release_ready':False,
       'installer_boot_only':True,'module_settings_changed_by_installer':False,
-      'required_bootloader':'S928BXXS6EZL1','orangefox_rom_identity_fallback':True,'mixed_bootloader_compatibility_verified':False
+      'accepted_bootloaders':['S928BXXS6EZL1','S928BXXS4BYH4'],'orangefox_rom_identity_fallback':True,
+      'byh4_source_boot_sha256':'b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668','byh4_repack_preflight_passed':True,'byh4_physical_boot_tested':False,'bootloader_update_included':False
     }
+    evidence=load(Path(__file__).with_name('byh4-adb-preflight.json'))
+    require(evidence['r10_image_sha256']==receipt['image_sha256'] and evidence['source_boot_sha256']==receipt['byh4_source_boot_sha256'] and evidence['repack_roundtrip_passed'] is True and evidence['actual_adb_target_guard_passed'] is True and evidence['boot_partition_unchanged'] is True and evidence['r10_physical_boot_tested'] is False,'BYH4 preflight evidence mismatch')
+    (stage/'BYH4-ADB-PREFLIGHT.json').write_text(json.dumps(evidence,indent=2)+'\n')
     (stage/'FIRMWARE-TARGET.json').write_text(json.dumps(receipt,indent=2)+'\n')
     (stage/'TEST-SCOPE.txt').write_text(
        'KAOSLAB R10 KERNEL TEST ONLY\n'
@@ -74,7 +78,7 @@ def main():
        'Existing module settings are not altered by the installer. Existing incompatible modules can still cause boot problems.\n'
        'The runtime SUSFS symbol switch is unsupported. Not an all-functions final release.\n'
        'Keep a verified original boot backup and a recovery path before testing. The installer refuses mismatched or unavailable device identification.\n'
-       'OrangeFox ROM metadata fallback requires matching incremental and fingerprint; the bootloader must be S928BXXS6EZL1. Mixed BYH4/EZL1 is not verified or allowed.\n'
+       'OrangeFox ROM metadata fallback requires matching incremental and fingerprint. BYH4 is allowed only for the exact audited EZL1 source boot hash, capacity and unlocked state. No bootloader update. Physical R10 boot not tested.\n'
     )
     paths={x.relative_to(stage).as_posix() for x in stage.rglob('*') if x.is_file()}
     require(not any(x.endswith(('.ko','.ko.gz','.ko.xz','.ko.zst','.zip')) or x.startswith('modules/') for x in paths),'Unexpected bundled external module')

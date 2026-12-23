@@ -1,4 +1,4 @@
-name: R10 OrangeFox-corrected SM-S928B EZL1 kernel-only AnyKernel3 TEST ZIP
+name: R10 OrangeFox BYH4 preflight-qualified EZL1 kernel-only AnyKernel3 TEST ZIP
 on:
   push:
     branches:
@@ -100,6 +100,7 @@ jobs:
           test "$(git -C "$ak" rev-parse HEAD)" = e1e9dce98430c5c6f231f7094a8c7f4ecaf50948
           bash -n "$rel/anykernel.sh"
           python3 "$rel/test-orangefox-guard.py" "$rel/anykernel.sh" | tee "$work/report/ORANGEFOX-GUARD-TESTS.json"
+          cp "$rel/byh4-adb-preflight.json" "$work/report/BYH4-ADB-PREFLIGHT.json"
           python3 "$rel/package-anykernel.py" --template "$ak" --manifest "$rel/anykernel-template-sha256.json" --script "$rel/anykernel.sh" --original "$work/Original.Image" --patched "$work/Patched.Image" --kpm "$work/KPM.json" --r9 "$work/R9.json" --stock "$work/EZL1-STOCK-ABI.json" --symvers "$work/Module.symvers" --review "$work/review.json" --audit-only | tee "$work/report/ANYKERNEL3-PREFLIGHT.json"
           python3 - "$work/report/ANYKERNEL3-PREFLIGHT.json" <<'PY'
           import json,sys
@@ -114,7 +115,7 @@ jobs:
           work="$RUNNER_TEMP/r10-final-audit";rel="$GITHUB_WORKSPACE/features/r10/release";ak="$RUNNER_TEMP/AnyKernel3"
           out="$RUNNER_TEMP/r10-test-output"
           mkdir -p "$out"
-          zip="$out/R10-6.1.162-SukiSU-Nova35204-SUSFS2.4.0-KPM-S928BXXS6EZL1-EUX-OrangeFox-r2-AnyKernel3-KERNEL-TEST.zip"
+          zip="$out/R10-6.1.162-SukiSU-Nova35204-SUSFS2.4.0-KPM-S928BXXS6EZL1-EUX-OrangeFox-BYH4-r3-AnyKernel3-KERNEL-TEST.zip"
           python3 "$rel/package-anykernel-test.py" --template "$ak" --manifest "$rel/anykernel-template-sha256.json" --script "$rel/anykernel.sh" --original "$work/Original.Image" --patched "$work/Patched.Image" --kpm "$work/KPM.json" --r9 "$work/R9.json" --stock "$work/EZL1-STOCK-ABI.json" --symvers "$work/Module.symvers" --review "$work/review.json" --stability "$work/Stability.json" --output "$zip" | tee "$work/report/KERNEL-TEST-PACKAGING.json"
           python3 "$rel/test-orangefox-guard.py" "$zip" | tee "$work/report/PACKAGED-ORANGEFOX-GUARD-TESTS.json"
           unzip -t "$zip"
@@ -122,7 +123,7 @@ jobs:
       - name: Upload the exact flashable kernel-only TEST archive and checksum
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: R10-EZL1-OrangeFox-r2-AnyKernel3-KERNEL-TEST
+          name: R10-EZL1-OrangeFox-BYH4-r3-AnyKernel3-KERNEL-TEST
           path: |
             ${{ runner.temp }}/r10-test-output/*.zip
             ${{ runner.temp }}/r10-test-output/*.zip.sha256
@@ -131,7 +132,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: R10-EZL1-OrangeFox-r2-kernel-test-audit
+          name: R10-EZL1-OrangeFox-BYH4-r3-kernel-test-audit
           path: ${{ runner.temp }}/r10-final-audit/report/
           if-no-files-found: warn
           retention-days: 30

@@ -21,7 +21,8 @@ def template_check(template,manifest,script):
     content=script.read_text()
     for x in ('do.devicecheck=1','device.name1=e3q','device.name2=e3qxeea',
               '[ "$s928b_pda" = "S928BXXS6EZL1" ]','[ "$s928b_csc" = "EUX" ]',
-              "SM-S928B|SM-S928B/DS)",'[ "$s928b_bl" = "S928BXXS6EZL1" ]',
+              "SM-S928B|SM-S928B/DS)",'[ "$s928b_bl" = "S928BXXS6EZL1" ]','[ "$s928b_bl" = "S928BXXS4BYH4" ]',
+              'b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668','blockdev --getsize64','sha256sum "$r10_boot"',
               'orangefox.system.incremental','orangefox.system.fingerprint','ro.boot.sales_code','ro.boot.bootloader','block=boot','do.modules=0','do.systemless=0'):
         require(x in content,"Installer safety invariant missing: "+x)
     require(content.index('# BEGIN R10 TARGET GUARD') < content.index('[ "$s928b_csc" = "EUX" ]') < content.index('[ "$s928b_bl" = "S928BXXS6EZL1" ]') < content.index('# END R10 TARGET GUARD') < content.index("\nsplit_boot\n"),"Flash guard ordering")
@@ -113,7 +114,7 @@ def main():
              "stock_abi_passed":True,"r9_regression_passed":True,"kpm_static_review_passed":True,
              "runtime_symbol_switch_supported":False,"device_boot_tested":False,
              "installer_boot_only":True,"module_settings_changed_by_installer":False,
-             "required_bootloader":FIRMWARE,"orangefox_rom_identity_fallback":True,"mixed_bootloader_compatibility_verified":False}
+             "accepted_bootloaders":[FIRMWARE,"S928BXXS4BYH4"],"orangefox_rom_identity_fallback":True,"byh4_source_boot_sha256":"b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668","byh4_repack_preflight_passed":True,"byh4_physical_boot_tested":False}
     (stage/"FIRMWARE-TARGET.json").write_text(json.dumps(receipt,indent=2)+"\n")
     with zipfile.ZipFile(a.output,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
         for path in sorted(stage.rglob("*")):

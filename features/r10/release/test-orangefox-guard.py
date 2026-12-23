@@ -22,7 +22,8 @@ fox={
     'ro.product.device':'e3q','ro.build.PDA':'','ro.csc.sales_code':'',
     'ro.boot.sales_code':'EUX','orangefox.system.incremental':target,
     'orangefox.system.fingerprint':fp,'ro.build.version.incremental':target,
-    'ro.build.fingerprint':fp,'ro.boot.bootloader':target,'ro.bootloader':target
+    'ro.build.fingerprint':fp,'ro.boot.bootloader':target,'ro.bootloader':target,
+    'ro.boot.vbmeta.device_state':'unlocked'
 }
 stock={key:value for key,value in fox.items() if not key.startswith('orangefox.')}
 stock.update({'ro.build.PDA':target,'ro.csc.sales_code':'EUX'})
@@ -32,7 +33,15 @@ def case(name, base, expected, message=None, **changes):
     cases.append((name,props,expected,message))
 case('normal_exact_ezl1',stock,True)
 case('orangefox_missing_pda_csc_exact_ezl1',fox,True)
-case('actual_adb_snapshot_mixed_bootloader',fox,False,'Unverified bootloader: S928BXXS4BYH4',**{'ro.boot.bootloader':'S928BXXS4BYH4','ro.bootloader':'S928BXXS4BYH4'})
+byh4={**fox,'ro.boot.bootloader':'S928BXXS4BYH4','ro.bootloader':'S928BXXS4BYH4'}
+case('actual_adb_snapshot_mixed_bootloader',byh4,True)
+case('byh4_wrong_boot_digest',byh4,False,'source boot hash differs',__hash='0'*64)
+case('byh4_wrong_boot_capacity',byh4,False,'boot partition capacity differs',__capacity='33554432')
+case('byh4_wrong_target_partition',byh4,False,'boot target differs',__target='/dev/block/other')
+case('byh4_locked_device',byh4,False,'requires the previously verified unlocked',**{'ro.boot.vbmeta.device_state':'locked'})
+case('byh4_missing_bootloader_property',byh4,False,'requires concordant bootloader',**{'ro.bootloader':''})
+case('byh4_hash_unavailable',byh4,False,'Cannot verify BYH4',__hash_error='1')
+case('wrong_bootloader',fox,False,'Unverified bootloader',**{'ro.boot.bootloader':'S928BXXS5OTHER','ro.bootloader':'S928BXXS5OTHER'})
 case('wrong_pda_even_with_fox_target',fox,False,'Requires firmware',**{'ro.build.PDA':'S928BXXU6EZJB'})
 case('wrong_fox_incremental',fox,False,'Missing PDA',**{'orangefox.system.incremental':'S928BXXU6EZJB'})
 case('missing_fox_incremental',fox,False,'Missing PDA',**{'orangefox.system.incremental':''})
@@ -53,12 +62,20 @@ for name,props,expected,message in cases:
     mock+=''.join('  '+shlex.quote(k)+') printf "%s\\n" '+shlex.quote(v)+' ;;\n' for k,v in props.items())
     mock+='  *) printf "\\n" ;;\nesac; }\n'
     mock+='ui_print() { printf "%s\\n" "$*"; }\nabort() { printf "%s\\n" "$*"; exit 91; }\n'
+    # Mock read-only block probes. No actual block device is used by this test.
+    mock+='BLOCK=/dev/block/bootdevice/by-name/boot\n'
+    mock+='readlink() { case "$2" in /dev/block/by-name/boot) printf "%s\\n" /dev/block/sda27 ;; *) printf "%s\\n" '+shlex.quote(props.get('__target','/dev/block/sda27'))+' ;; esac; }\n'
+    mock+='blockdev() { printf "%s\\n" '+shlex.quote(props.get('__capacity','100663296'))+'; }\n'
+    if props.get('__hash_error'):
+        mock+='sha256sum() { return 1; }\n'
+    else:
+        mock+='sha256sum() { printf "%s  /dev/block/by-name/boot\\n" '+shlex.quote(props.get('__hash','b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668'))+'; }\n'
     p=subprocess.run(['sh','-c',mock+guard+'\nprintf "GUARD-PASS\\n"\n'],capture_output=True,text=True,timeout=10)
     passed=p.returncode==0 and 'GUARD-PASS' in p.stdout
     assert passed==expected,(name,p.returncode,p.stdout,p.stderr)
     if not expected:
         assert p.returncode==91 and message in p.stdout and 'GUARD-PASS' not in p.stdout,(name,p.stdout)
     if name=='actual_adb_snapshot_mixed_bootloader':
-        assert 'Firmware identity confirmed using OrangeFox ROM metadata.' in p.stdout
+        assert 'Firmware identity confirmed using OrangeFox ROM metadata.' in p.stdout and 'BYH4/EZL1 exact source boot verified' in p.stdout
     report.append({'case':name,'expected_allow':expected,'observed_allow':passed,'passed':True,'output':p.stdout.strip()})
 print(json.dumps({'guard_tests_passed':True,'cases':report,'physical_flash_tested':False},indent=2))

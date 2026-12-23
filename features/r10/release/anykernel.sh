@@ -107,17 +107,41 @@ boot_csc=$(r10_prop ro.boot.sales_code)
 [ -z "$boot_csc" ] || [ "$boot_csc" = "$s928b_csc" ] ||
     abort "  -> Conflicting boot CSC: $boot_csc"
 
-# The original EZL1 firmware archive identifies BL_S928BXXS6EZL1.
-# Mixed BYH4/EZL1 bootloader/ROM compatibility is not verified.
-# Refuse the mixed configuration rather than dropping the guard.
+# Accept the exact stock EZL1 bootloader or the separately audited
+# BYH4/EZL1 configuration. BYH4 is allowed only with matching boot
+# properties and the exact previously inspected source boot partition.
 s928b_bl=$(r10_prop ro.boot.bootloader)
 legacy_bl=$(r10_prop ro.bootloader)
 [ -n "$s928b_bl" ] || s928b_bl="$legacy_bl"
-[ "$s928b_bl" = "S928BXXS6EZL1" ] ||
-    abort "  -> Unverified bootloader: ${s928b_bl:-unknown}; requires S928BXXS6EZL1. No boot image written."
 [ -z "$legacy_bl" ] || [ "$legacy_bl" = "$s928b_bl" ] ||
     abort "  -> Conflicting bootloader identities. No boot image written."
-ui_print "  -> Firmware target SM-S928B S928BXXS6EZL1 (EUX), matching bootloader."
+if [ "$s928b_bl" = "S928BXXS6EZL1" ]; then
+    ui_print "  -> Matching EZL1 bootloader."
+elif [ "$s928b_bl" = "S928BXXS4BYH4" ]; then
+    [ "$(r10_prop ro.boot.bootloader)" = "S928BXXS4BYH4" ] &&
+        [ "$legacy_bl" = "S928BXXS4BYH4" ] ||
+        abort "  -> BYH4 requires concordant bootloader properties."
+    [ "$(r10_prop ro.boot.vbmeta.device_state)" = "unlocked" ] ||
+        abort "  -> BYH4 requires the previously verified unlocked device state."
+    r10_boot=/dev/block/by-name/boot
+    r10_target=$(readlink -f "${BLOCK:-}" 2>/dev/null) ||
+        abort "  -> Cannot resolve AnyKernel boot target."
+    r10_actual=$(readlink -f "$r10_boot" 2>/dev/null) ||
+        abort "  -> Cannot resolve BYH4 source boot partition."
+    [ -n "$r10_target" ] && [ "$r10_target" = "$r10_actual" ] ||
+        abort "  -> BYH4 boot target differs from the audited partition."
+    [ "$(blockdev --getsize64 "$r10_boot" 2>/dev/null)" = "100663296" ] ||
+        abort "  -> BYH4 boot partition capacity differs from audited source."
+    r10_digest=$(sha256sum "$r10_boot" 2>/dev/null) ||
+        abort "  -> Cannot verify BYH4 source boot image."
+    r10_digest=${r10_digest%% *}
+    [ "$r10_digest" = "b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668" ] ||
+        abort "  -> BYH4 source boot hash differs from audited EZL1 baseline."
+    ui_print "  -> BYH4/EZL1 exact source boot verified; no bootloader update."
+else
+    abort "  -> Unverified bootloader: ${s928b_bl:-unknown}. No boot image written."
+fi
+ui_print "  -> Firmware target SM-S928B S928BXXS6EZL1 (EUX)."
 # END R10 TARGET GUARD
 
 # boot install
