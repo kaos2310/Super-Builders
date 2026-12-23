@@ -49,6 +49,19 @@ jobs:
                       h=hashlib.sha256(z.read(path)).hexdigest();report['release_assets_checked'].append({'asset':a['name'],'module_path':path,'sha256':h})
                       if h==report['supplied_binary_sha256']:report['matching_published_binary']=True
               dst.unlink()
+          # Read-only review of the exact source's private kernel dependency.
+          # Do not execute it, derive addresses, or attempt to bypass module verification.
+          code=(root/'nuke_ext4_lkm/nuke.c').read_text()
+          sym='ext4_unregister_sysfs'
+          report['native_source_review']={
+              'source_sha256':hashlib.sha256(code.encode()).hexdigest(),
+              'references_private_ext4_routine':sym in code,
+              'declares_runtime_module_parameter':bool(re.search(r'\bmodule_param(?:_named)?\s*\(',code)),
+              'uses_function_pointer':bool(re.search(r'\(\s*\*\s*\w+\s*\)\s*\(',code)),
+              'private_runtime_call_not_covered_by_regular_import_crc':sym in code and 'module_param' in code,
+              'requires_independent_runtime_safety_review':True,
+              'release_allowed':False,
+          }
           # A matching published hash does not establish a safe module or a
           # reproducible build against the current Samsung 6.1.162 ABI.
           (work/'report/R10-ZEROMOUNT-UPSTREAM-PROVENANCE.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2))
