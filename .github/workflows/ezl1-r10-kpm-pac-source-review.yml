@@ -1,0 +1,61 @@
+name: R10 native KPM PAC source audit
+run-name: SM-S928B EZL1 R10 source review of PAC instruction changes
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-kpm-pac-source-review.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fetch exact audited native engine source and record PAC transformation implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-pac-review"
+          mkdir -p "$work/report"
+          git init -q "$work/engine"
+          git -C "$work/engine" remote add origin https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch.git
+          git -C "$work/engine" fetch --no-tags --depth=1 origin 6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678
+          git -C "$work/engine" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/engine" rev-parse HEAD)" = 6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678
+          git -C "$work/engine" rev-parse HEAD > "$work/report/engine-pin.txt"
+          git -C "$work/engine" grep -n -Ei 'paciasp|autiasp|pacibsp|autibsp|PAC.*NOP|NOP.*PAC|sync.*nop|0xd503233f|0xd50323bf|0xd503237f|0xd50323ff' -- tools kernel > "$work/report/pac-source-matches.txt" || true
+          git -C "$work/engine" ls-tree -r --name-only HEAD tools kernel > "$work/report/source-paths.txt"
+          # The full source snapshot is public project source, not a binary or secret.
+          # Keep it separate from the final Image and never change/disable PAC here.
+          git -C "$work/engine" archive --format=tar.gz HEAD tools kernel > "$work/report/engine-source.tar.gz"
+      - name: Verify actual R10 PAC receipt from the pinned build artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-pac-review"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17610124576/zip" > "$work/audit.zip"
+          echo "9f15796ed2ea297f7974056b4520f6a80c3cf22236541be0845bbe09387f7722  $work/audit.zip" | sha256sum --check
+          unzip -p "$work/audit.zip" R10-KPM-IMAGE-AUDIT.json > "$work/report/R10-KPM-IMAGE-AUDIT.json"
+          python3 - "$work/report/R10-KPM-IMAGE-AUDIT.json" <<'PY'
+          from pathlib import Path
+          import json,sys
+          r=json.loads(Path(sys.argv[1]).read_text())
+          assert r["r10_image_audited"] and r["engine"]["kernelpatch_pin"]=="6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678"
+          assert r["original_sha256"]=="104f91c434e61b92b42bc8ae1485564b9095adaeff61e0449e0772b788c95c30"
+          assert r["patched_sha256"]=="6557bc67fa258868fe43a478c6119d07c2e0704822e61a673134af3d221c21f3"
+          assert r["pac_change_count"]==20 and r["pac_change_locations_reviewed"] is False
+          print("Actual linked image PAC audit retained. No release authorization.")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: R10-KPM-PAC-source-review-NOT-FLASHABLE
+          path: ${{ runner.temp }}/r10-pac-review/report/
+          if-no-files-found: warn
+          retention-days: 7
