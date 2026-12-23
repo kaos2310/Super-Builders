@@ -371,7 +371,11 @@ jobs:
           assert s.count(anchor)==1
           s=s.replace(anchor,'r=request(); r.mask=SUSFS_RT_SYMBOLS; r.expected_generation=1; CHECK(susfs_runtime_handle(CMD_SUSFS_RUNTIME_SET,&r)==-EINVAL); '+anchor)
           (tmp/"runtime.c").write_text(s)
-          cflags=["cc","-Wall","-Wextra","-Werror","-O2","-pthread","-I"+str(common/"include/linux"),"-I"+str(common/"fs")]
+          # Copy the literal production headers into an isolated host-test
+          # include directory; never shadow libc stddef.h with kernel stddef.h.
+          for src in (common/"include/linux/susfs_runtime_abi.h", common/"fs/susfs_runtime_impl.h"):
+              (tmp/src.name).write_bytes(src.read_bytes())
+          cflags=["cc","-Wall","-Wextra","-Werror","-O2","-pthread","-I"+str(tmp)]
           for enabled in (False,True):
               out=tmp/("enabled" if enabled else "disabled")
               flags=["-DEXPECT_SUPPORTED="+("7" if enabled else "0"),"-DCONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS"]
