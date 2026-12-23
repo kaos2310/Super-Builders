@@ -1,0 +1,68 @@
+name: R10 legacy ZeroMount source parity review
+on:
+  push:
+    branches:
+      - codex/ezl1-nova35204-susfs240-full-r10
+    paths:
+      - '.github/workflows/ezl1-r10-legacy-zm-review.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: f269b2d31779901efe920c3c8a3f00838e35e119
+          path: r10-reference-builder
+          sparse-checkout: android14-6.1/SukiSU-Ultra/patches
+          persist-credentials: false
+      - name: Reconstruct exact affected R10 sources from audited patches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/r10-zm-review"; mkdir -p "$work/out"
+          git init -q "$work/samsung"
+          git -C "$work/samsung" remote add origin https://github.com/bushman74/SM-S928B-Kernel.git
+          git -C "$work/samsung" sparse-checkout set --no-cone 'kernel_platform/common/fs/readdir.c' 'kernel_platform/common/fs/proc/task_mmu.c'
+          git -C "$work/samsung" fetch --filter=blob:none --depth=1 origin a0b4d20cf92723c7746d3b2fbcd2b042efd20612
+          git -C "$work/samsung" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/samsung" rev-parse HEAD)" = a0b4d20cf92723c7746d3b2fbcd2b042efd20612
+          common="$work/common"; mkdir -p "$common/fs/proc" "$common/include/linux"
+          cp "$work/samsung/kernel_platform/common/fs/readdir.c" "$common/fs/"
+          cp "$work/samsung/kernel_platform/common/fs/proc/task_mmu.c" "$common/fs/proc/"
+          git -C "$common" init -q
+          git -C "$common" add .
+          git -C "$common" -c user.name=R10-CI -c user.email=ci@example.invalid commit -qm 'Exact selected baseline'
+          git init -q "$work/susfs"
+          git -C "$work/susfs" fetch --no-tags --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git a660a45bb3c41394d62a91b505e003f0ee6c59f5
+          git -C "$work/susfs" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$work/susfs" rev-parse HEAD)" = a660a45bb3c41394d62a91b505e003f0ee6c59f5
+          python3 "$GITHUB_WORKSPACE/ci/r10/assemble-susfs.py" "$work/susfs/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch" "$GITHUB_WORKSPACE/ci/r10/susfs-ezl1-five.patch" "$work/susfs-port.patch"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17610124576/zip" > "$work/diagnostics.zip"
+          echo "9f15796ed2ea297f7974056b4520f6a80c3cf22236541be0845bbe09387f7722  $work/diagnostics.zip" | sha256sum -c
+          unzip -p "$work/diagnostics.zip" enhanced-feature-kernel.patch > "$work/enhanced-feature-kernel.patch"
+          for p in "$GITHUB_WORKSPACE/profile/samsung-ezl1.patch" "$work/susfs-port.patch" "$work/enhanced-feature-kernel.patch" "$GITHUB_WORKSPACE/features/r10/uid-runtime/uid-runtime-kernel.patch"; do
+            git -C "$common" apply --include='fs/readdir.c' --include='fs/proc/task_mmu.c' --include='fs/zeromount.c' --include='include/linux/zeromount.h' "$p"
+          done
+          cp -a "$common/fs" "$common/include" "$work/out/"
+          cp "$GITHUB_WORKSPACE/r10-reference-builder/android14-6.1/SukiSU-Ultra/patches/60_zeromount-android14-6.1.patch" "$work/out/legacy-reference.patch"
+          find "$work/out" -type f -print0 | xargs -0 sha256sum > "$work/out/source-sha256.txt"
+          # No verdict is issued for the 32-bit ABI based on syntax alone.
+          grep -nE 'getdents|zeromount_inject' "$common/fs/readdir.c" > "$work/out/getdents-review.txt"
+          grep -nE 'show_map|zeromount|bypass_orig' "$common/fs/proc/task_mmu.c" > "$work/out/mmap-review.txt"
+          cat "$work/out/getdents-review.txt" "$work/out/mmap-review.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-ZeroMount-exact-legacy-review-sources
+          path: ${{ runner.temp }}/r10-zm-review/out/
+          if-no-files-found: error
+          retention-days: 7
