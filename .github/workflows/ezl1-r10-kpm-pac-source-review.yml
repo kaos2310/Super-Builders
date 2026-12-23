@@ -22,8 +22,15 @@ jobs:
           work="$RUNNER_TEMP/r10-pac-review"
           mkdir -p "$work/report"
           git init -q "$work/engine"
-          git -C "$work/engine" remote add origin https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch.git
-          git -C "$work/engine" fetch --no-tags --depth=1 origin 6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678
+          found=0
+          for url in \
+            https://git.nya.shirkneko.top:20003/shirkneko/SukiSU_KernelPatch_patch.git \
+            https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch.git \
+            https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch.git \
+            https://github.com/SukiSU-Ultra/SukiSU_KernelPatch_patch.git; do
+            if git -C "$work/engine" fetch --no-tags --depth=1 "$url" 6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678; then found=1; break; fi
+          done
+          test "$found" = 1
           git -C "$work/engine" checkout -q --detach FETCH_HEAD
           test "$(git -C "$work/engine" rev-parse HEAD)" = 6816e5ad0bbcdec7e4b77c72a63281cfc0cf0678
           git -C "$work/engine" rev-parse HEAD > "$work/report/engine-pin.txt"
