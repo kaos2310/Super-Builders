@@ -142,12 +142,17 @@ jobs:
           build_id=spec["build_run_id"];build_sha=spec["build_head_sha"]
           run(build_id,build_sha)
           artifacts=api(f"actions/runs/{int(build_id)}/artifacts?per_page=100")["artifacts"]
-          def get(name,dest):
+          def get_linked(name,dest):
               matches=[x for x in artifacts if x["name"]==name]
               assert len(matches)==1,name
-              artifact(matches[0]["id"],build_id,build_sha,name,dest)
-          get("R10-RAW-LINKED-IMAGE-FOR-VERIFICATION-NOT-FLASHABLE",out/"linked.zip")
-          get("R10-RAW-KPM-IMAGE-FOR-VERIFICATION-NOT-FLASHABLE",out/"kpm.zip")
+              a=artifact(matches[0]["id"],build_id,build_sha,name,dest)
+              return a["id"]
+          linked_id=get_linked("R10-RAW-LINKED-IMAGE-FOR-VERIFICATION-NOT-FLASHABLE",out/"linked.zip")
+          kpm_run=spec["kpm_run_id"];kpm_head=spec["kpm_head_sha"]
+          run(kpm_run,kpm_head)
+          kpm_artifact=artifact(spec["kpm_artifact_id"],kpm_run,kpm_head,
+                                "R10-RAW-KPM-PAC-PRESERVED-NOT-FLASHABLE",out/"kpm.zip")
+          assert kpm_artifact["digest"]=="sha256:"+spec["kpm_artifact_sha256"]
           with zipfile.ZipFile(out/"linked.zip") as z:
               export(z,"Image",out/"Original.Image")
               export(z,"Module.symvers",out/"Module.symvers")
@@ -155,6 +160,10 @@ jobs:
               export(z,"Image",out/"Patched.Image")
               export(z,"R10-KPM-IMAGE-AUDIT.json",out/"KPM.json")
               export(z,"r9-abi-regression.json",out/"R9.json")
+          kpm=json.loads((out/"KPM.json").read_text())
+          assert kpm["linked_input_run_id"]==build_id and kpm["linked_input_artifact_id"]==linked_id
+          assert kpm["original_sha256"]==sha(out/"Original.Image")
+          assert kpm["native_unpatch_is_byte_exact"] is True and kpm["native_pac_nop_changes"]==[]
           assert sha(out/"Patched.Image")==spec["review"]["image_sha256"]
           stock_run=spec["stock_run_id"];stock_sha=spec["stock_head_sha"]
           run(stock_run,stock_sha)
@@ -218,3 +227,4 @@ jobs:
           path: ${{ runner.temp }}/release/EZL1-STOCK-ABI.json
           if-no-files-found: warn
           retention-days: 30
+
