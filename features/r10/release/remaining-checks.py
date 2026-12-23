@@ -50,6 +50,27 @@ def source_checks(f):
 
 def normalize(n):return PurePosixPath(n).name
 
+def historical_imports(data):
+    """Diagnostic-only reader; does not change the strict original-stock ABI gate."""
+    req(len(data)>=64 and data[:6]==b"\x7fELF\x02\x01" and struct.unpack_from('<HH',data,16)==(1,183),'not ARM64 ET_REL')
+    off=struct.unpack_from('<Q',data,40)[0];es,n,idx=struct.unpack_from('<HHH',data,58)
+    req(es==64 and 0<idx<n and off+es*n<=len(data),'ELF section bounds')
+    secs=[struct.unpack_from('<IIQQQQIIQQ',data,off+i*es) for i in range(n)]
+    def payload(i):
+        x=secs[i];req(x[1]!=8 and x[4]+x[5]<=len(data),'section payload bounds');return data[x[4]:x[4]+x[5]]
+    names=payload(idx)
+    def label(x):
+        req(x<len(names) and b'\0' in names[x:],'section name bounds');return names[x:].split(b'\0',1)[0].decode('ascii')
+    labels=[label(x[0]) for x in secs];req('.modinfo' in labels and '__versions' in labels,'no modversion metadata')
+    vermagic=[x.decode('ascii').split('=',1)[1] for x in payload(labels.index('.modinfo')).split(b'\0') if x.startswith(b'vermagic=')];req(len(vermagic)==1,'ambiguous vermagic')
+    table=payload(labels.index('__versions'));req(len(table)>0 and len(table)%64==0,'bad CRC table length')
+    imports={}
+    for i in range(0,len(table),64):
+        crc=struct.unpack_from('<Q',table,i)[0];raw=table[i+8:i+64];req(crc<=0xffffffff and b'\0' in raw,'CRC value or name bounds')
+        name=raw.split(b'\0',1)[0].decode('ascii');req(re.fullmatch(r'[A-Za-z0-9_.$]+',name) and name not in imports,'invalid or duplicate symbol');imports[name]=crc
+    req('module_layout' in imports,'missing module_layout')
+    return vermagic[0], imports
+
 def module_checks(outer, linked, work, abi):
     kernel,_=abi.read_symvers(linked); results={}
     for path,blob in outer.items():
@@ -81,13 +102,22 @@ def module_checks(outer, linked, work, abi):
                     report['missing_from_linked_kernel']=[n for n in sorted(imports) if n not in kernel]
                     report['changed_linked_crc']=[n for n,c in sorted(imports.items()) if n in kernel and kernel[n]!=c]
                     report['linked_crc_only_passed']=not(report['missing_from_linked_kernel'] or report['changed_linked_crc'])
-                except Exception as e:report.update(error=str(e),linked_crc_only_passed=False)
+                except Exception as e:report.update(strict_release_identity_error=str(e),linked_crc_only_passed=False)
+                # Other kernel families are bundled references, not R10 candidates.
+                report['r10_kernel_family_candidate']=normalize(name)=='nuke-android14-6.1.ko'
+                if report['r10_kernel_family_candidate']:
+                    try:
+                        vermagic,imports=historical_imports(data)
+                        missing=sorted(n for n in imports if n not in kernel)
+                        changed=[{'symbol':n,'module_crc':f'0x{c:08x}','linked_crc':f'0x{kernel[n]:08x}'} for n,c in sorted(imports.items()) if n in kernel and kernel[n]!=c]
+                        report['historical_binary_diagnostic']={'vermagic':vermagic,'import_count':len(imports),'matching_crc_count':len(imports)-len(missing)-len(changed),'missing_symbols':missing,'changed_crc':changed,'all_import_crcs_match':not(missing or changed),'does_not_override_exact_release_identity':True}
+                    except Exception as err:report['historical_binary_diagnostic']={'error':str(err)}
                 lkms.append(report);target.unlink()
             if level<2 and name.endswith('.zip') and data.startswith(b'PK\x03\x04'):
                 with zipfile.ZipFile(io.BytesIO(data)) as z:
                     req(sum(x.file_size for x in z.infolist())<250000000,'unexpected nested archive size')
                     for n,b in zip_members(z).items():queue.append((name+'!/'+n,b,level+1))
-        results[manifest['module_id']]={'zip_sha256':sha(blob),'checksum_files_verified':len(verified),'installer_blocked':blocked,'native_binary_inventory':elf,'lkm_inventory':lkms,'native_core_rebuilt':manifest['native_core_rebuilt'],'reference_lkm_rebuilt':manifest['reference_lkm_rebuilt'],'device_module_installation_tested':False}
+        results[manifest['module_id']]={'zip_sha256':sha(blob),'checksum_files_verified':len(verified),'installer_blocked':blocked,'native_binary_inventory':elf,'all_native_elf_arm64':all(x['machine']==183 for x in elf),'lkm_inventory':lkms,'native_core_rebuilt':manifest['native_core_rebuilt'],'reference_lkm_rebuilt':manifest['reference_lkm_rebuilt'],'device_module_installation_tested':False}
     req(set(results)=={'ReSuSFS','meta-zeromount'},'both module candidates are required')
     return results
 
@@ -122,5 +152,6 @@ def main():
     print(json.dumps({'source':report['source'],'synthetic_parser_tests':report['synthetic_parser_tests'],'module_summary':{k:{'checksum_files_verified':v['checksum_files_verified'],'native_elf_count':len(v['native_binary_inventory']),'lkm_count':len(v['lkm_inventory']),'lkm_failed':sum(not x['linked_crc_only_passed'] for x in v['lkm_inventory'])} for k,v in report['modules'].items()}},indent=2))
     req(report['all_parser_fixtures_passed'],'one or more synthetic stock parser checks failed')
     req(report['source']['kernel_source_parity_passed'],'release gate: legacy ZeroMount source parity fails')
-    req(all(x['linked_crc_only_passed'] for v in report['modules'].values() for x in v['lkm_inventory']),'release gate: native LKM CRC cannot be verified')
+    req(all(v['all_native_elf_arm64'] for v in report['modules'].values()),'release gate: non-ARM64 native binary')
+    req(all(x['linked_crc_only_passed'] for v in report['modules'].values() for x in v['lkm_inventory'] if x['r10_kernel_family_candidate']),'release gate: R10 native LKM exact compatibility not verified')
 if __name__=='__main__':main()
