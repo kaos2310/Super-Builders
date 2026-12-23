@@ -1,0 +1,452 @@
+--- a/fs/zeromount.c
++++ b/fs/zeromount.c
+@@ -25,6 +25,7 @@
+ #endif
+ #include <linux/reboot.h>
+ #include <linux/bitmap.h>
++#include <linux/mutex.h>
+ 
+ int zeromount_debug_level = 0;
+ 
+@@ -34,6 +35,7 @@
+ DEFINE_HASHTABLE(zeromount_ino_ht, ZEROMOUNT_HASH_BITS);
+ LIST_HEAD(zeromount_rules_list);
+ DEFINE_SPINLOCK(zeromount_lock);
++static DEFINE_MUTEX(zeromount_ioctl_lock);
+ 
+ atomic_t zeromount_enabled = ATOMIC_INIT(0);
+ static atomic_t zeromount_dirs_count = ATOMIC_INIT(0);
+@@ -636,71 +638,86 @@
+ 	return new_name;
+ }
+ 
+-/* Merged readdir injection: compat=0 for dirent64, compat=1 for dirent */
+-void zeromount_inject_dents_common(struct file *file, void __user **dirent,
+-				   int *count, loff_t *pos, int compat)
+-{
+-	char *page_buf, *dir_path;
++/* Keep the existing virtual directory stream strictly bounded. The
++ * original high-cookie namespace is not a generic filesystem ABI; callers
++ * must not redirect arbitrary large real offsets, or reads while disabled.
++ */
++bool zeromount_is_injected_pos(struct file *file)
++{
++	loff_t pos = file->f_pos;
++
++	return pos > ZEROMOUNT_MAGIC_POS &&
++	       pos < ZEROMOUNT_COOKIE_END &&
++	       !zeromount_should_skip() &&
++	       !zeromount_is_uid_blocked(current_uid().val) &&
++	       atomic_read(&zeromount_dirs_count) != 0;
++}
++
++/* Build a bounded, zero-padded kernel buffer while RCU protects names.
++ * copy_to_user may fault and sleep; do it only after dropping RCU and
++ * commit the stream cursor only after the copy succeeds.
++ * legacy=1 denotes the native-word-width linux_dirent, not COMPAT.
++ */
++int zeromount_inject_dents_common(struct file *file, void __user **dirent,
++				 int *count, loff_t *pos, int legacy)
++{
++	char *page_buf, *dir_path, *buffer;
+ 	unsigned long v_index;
+-
+-	if (zeromount_should_skip() ||
++	unsigned int capacity, used = 0;
++	int ret = 0;
++
++	if (*count <= 0 || *pos < 0 || zeromount_should_skip() ||
+ 	    zeromount_is_uid_blocked(current_uid().val))
+-		return;
++		return 0;
+ #ifdef CONFIG_KSU_SUSFS
+-	if (susfs_is_current_proc_umounted()) return;
++	if (susfs_is_current_proc_umounted())
++		return 0;
+ #endif
+-
+-	if (atomic_read(&zeromount_dirs_count) == 0 &&
+-	    *pos < ZEROMOUNT_MAGIC_POS)
+-		return;
++	if (atomic_read(&zeromount_dirs_count) == 0)
++		return 0;
++	/* Never interpret an arbitrary high filesystem cookie as virtual. */
++	if (*pos >= ZEROMOUNT_MAGIC_POS && !zeromount_is_injected_pos(file))
++		return 0;
+ 
+ 	page_buf = __getname();
+ 	if (!page_buf)
+-		return;
++		return -ENOMEM;
+ 
+ 	dir_path = d_path(&file->f_path, page_buf, PAGE_SIZE);
+-	if (IS_ERR(dir_path)) {
+-		__putname(page_buf);
+-		return;
+-	}
+-
+-	/* Skip if this directory is itself redirected */
++	if (IS_ERR(dir_path))
++		goto out_page;
++
++	/* Skip if this directory is itself redirected. */
+ 	{
+ 		const char *norm_p;
+ 		size_t norm_len;
+ 		u32 dir_hash;
+ 		bool is_redirected = false;
++		struct zeromount_rule *rule;
+ 
+ 		zeromount_normalize_inline(dir_path, &norm_p, &norm_len);
+ 		dir_hash = full_name_hash(NULL, norm_p, norm_len);
+ 
+ 		rcu_read_lock();
+-		{
+-			struct zeromount_rule *rule;
+-
+-			hash_for_each_possible_rcu(zeromount_rules_ht, rule,
+-						   node, dir_hash) {
+-				if (rule->vp_len == norm_len &&
+-				    memcmp(norm_p, rule->virtual_path,
+-					   norm_len) == 0 &&
+-				    (rule->flags & ZM_FLAG_ACTIVE)) {
+-					is_redirected = true;
+-					break;
+-				}
++		hash_for_each_possible_rcu(zeromount_rules_ht, rule, node, dir_hash) {
++			if (rule->vp_len == norm_len &&
++			    memcmp(norm_p, rule->virtual_path, norm_len) == 0 &&
++			    (rule->flags & ZM_FLAG_ACTIVE)) {
++				is_redirected = true;
++				break;
+ 			}
+ 		}
+ 		rcu_read_unlock();
+-
+-		if (is_redirected) {
+-			__putname(page_buf);
+-			return;
+-		}
+-	}
+-
+-	if (*pos >= ZEROMOUNT_MAGIC_POS) {
+-		v_index = *pos - ZEROMOUNT_MAGIC_POS;
+-	} else {
+-		v_index = 0;
++		if (is_redirected)
++			goto out_page;
++	}
++
++	v_index = *pos > ZEROMOUNT_MAGIC_POS ? *pos - ZEROMOUNT_MAGIC_POS : 0;
++	capacity = min_t(unsigned int, *count, PAGE_SIZE);
++	buffer = kzalloc(capacity, GFP_KERNEL);
++	if (!buffer) {
++		ret = -ENOMEM;
++		goto out_page;
+ 	}
+ 
+ 	{
+@@ -711,92 +728,95 @@
+ 		u32 zm_hash;
+ 		unsigned long cur_idx = 0;
+ 
+-		zeromount_normalize_inline(dir_path, &normalized,
+-					  &normalized_len);
++		zeromount_normalize_inline(dir_path, &normalized, &normalized_len);
+ 		zm_hash = full_name_hash(NULL, normalized, normalized_len);
+ 
+ 		rcu_read_lock();
+-		hash_for_each_possible_rcu(zeromount_dirs_ht, zm_dir,
+-					   node, zm_hash) {
++		hash_for_each_possible_rcu(zeromount_dirs_ht, zm_dir, node, zm_hash) {
+ 			if (strlen(zm_dir->dir_path) != normalized_len ||
+-			    memcmp(normalized, zm_dir->dir_path,
+-				   normalized_len) != 0)
++			    memcmp(normalized, zm_dir->dir_path, normalized_len) != 0)
+ 				continue;
+ 
+-			if (*pos < ZEROMOUNT_MAGIC_POS)
+-				*pos = ZEROMOUNT_MAGIC_POS;
+-
+-			list_for_each_entry_rcu(zm_child,
+-						&zm_dir->children_names,
+-						list) {
+-				char name_local[256];
+-				unsigned char type_local;
+-				int name_len, reclen;
++			list_for_each_entry_rcu(zm_child, &zm_dir->children_names, list) {
++				const char *name = zm_child->name;
++				size_t name_len, reclen;
+ 				unsigned long fake_ino;
++				loff_t next;
+ 
+ 				if (cur_idx++ < v_index)
+ 					continue;
+-
+-				strscpy(name_local, zm_child->name,
+-					sizeof(name_local));
+-				type_local = zm_child->d_type;
+-				name_len = strlen(name_local);
+-
+-				if (compat) {
+-					struct linux_dirent __user *de;
+-
+-					reclen = ALIGN(offsetof(struct linux_dirent, d_name) + name_len + 2, 4);
+-					if (*count < reclen)
+-						break;
+-					de = (struct linux_dirent __user *)*dirent;
+-					fake_ino = zeromount_generate_ino(dir_path, name_local);
+-					if (put_user(fake_ino, &de->d_ino) ||
+-					    put_user(ZEROMOUNT_MAGIC_POS + v_index + 1, &de->d_off) ||
+-					    put_user(reclen, &de->d_reclen) ||
+-					    copy_to_user(de->d_name, name_local, name_len) ||
+-					    put_user(0, de->d_name + name_len) ||
+-					    put_user(type_local, ((char __user *)de) + reclen - 1))
+-						break;
++				if (!name || !(name_len = strnlen(name, NAME_MAX + 1)) ||
++				    name_len > NAME_MAX) {
++					ret = -EIO;
++					break;
++				}
++				next = ZEROMOUNT_MAGIC_POS + v_index + 1;
++				if (next >= ZEROMOUNT_COOKIE_END) {
++					ret = -EOVERFLOW;
++					break;
++				}
++				if (legacy)
++					reclen = ALIGN(offsetof(struct linux_dirent, d_name) + name_len + 2,
++						       sizeof(unsigned long));
++				else
++					reclen = ALIGN(offsetof(struct linux_dirent64, d_name) + name_len + 1,
++						       sizeof(u64));
++				if (reclen > capacity - used) {
++					ret = -EINVAL;
++					break;
++				}
++				fake_ino = zeromount_generate_ino(dir_path, name);
++				if (legacy) {
++					struct linux_dirent *de = (void *)(buffer + used);
++
++					de->d_ino = fake_ino;
++					de->d_off = next;
++					de->d_reclen = reclen;
++					memcpy(de->d_name, name, name_len);
++					buffer[used + reclen - 1] = zm_child->d_type;
+ 				} else {
+-					struct linux_dirent64 __user *de64;
+-
+-					reclen = ALIGN(offsetof(struct linux_dirent64, d_name) + name_len + 1, sizeof(u64));
+-					if (*count < reclen)
+-						break;
+-					de64 = (struct linux_dirent64 __user *)*dirent;
+-					fake_ino = zeromount_generate_ino(dir_path, name_local);
+-					if (put_user(fake_ino, &de64->d_ino) ||
+-					    put_user(ZEROMOUNT_MAGIC_POS + v_index + 1, &de64->d_off) ||
+-					    put_user(reclen, &de64->d_reclen) ||
+-					    put_user(type_local, &de64->d_type) ||
+-					    copy_to_user(de64->d_name, name_local, name_len) ||
+-					    put_user(0, de64->d_name + name_len))
+-						break;
++					struct linux_dirent64 *de = (void *)(buffer + used);
++
++					de->d_ino = fake_ino;
++					de->d_off = next;
++					de->d_reclen = reclen;
++					de->d_type = zm_child->d_type;
++					memcpy(de->d_name, name, name_len);
+ 				}
+-
+-				*dirent = (void __user *)((char __user *)*dirent + reclen);
+-				*count -= reclen;
++				used += reclen;
+ 				v_index++;
+-				*pos = ZEROMOUNT_MAGIC_POS + v_index;
+ 			}
+ 			break;
+ 		}
+ 		rcu_read_unlock();
+ 	}
+ 
++	if (used) {
++		if (copy_to_user(*dirent, buffer, used)) {
++			ret = -EFAULT;
++		} else {
++			*pos = ZEROMOUNT_MAGIC_POS + v_index;
++			*dirent = (char __user *)*dirent + used;
++			*count -= used;
++			ret = 0;
++		}
++	}
++	kfree(buffer);
++out_page:
+ 	__putname(page_buf);
+-}
+-
+-void zeromount_inject_dents64(struct file *file, void __user **dirent,
+-			      int *count, loff_t *pos)
+-{
+-	zeromount_inject_dents_common(file, dirent, count, pos, 0);
+-}
+-
+-void zeromount_inject_dents(struct file *file, void __user **dirent,
++	return ret;
++}
++
++int zeromount_inject_dents64(struct file *file, void __user **dirent,
+ 			    int *count, loff_t *pos)
+ {
+-	zeromount_inject_dents_common(file, dirent, count, pos, 1);
++	return zeromount_inject_dents_common(file, dirent, count, pos, 0);
++}
++
++int zeromount_inject_dents(struct file *file, void __user **dirent,
++			  int *count, loff_t *pos)
++{
++	return zeromount_inject_dents_common(file, dirent, count, pos, 1);
+ }
+ 
+ #define EROFS_SUPER_MAGIC 0xE0F5E1E2
+@@ -1021,6 +1041,10 @@
+ 			goto unlock_out;
+ 
+ 		dir_node->dir_path = kstrdup(parent_path, GFP_ATOMIC);
++		if (!dir_node->dir_path) {
++			kfree(dir_node);
++			goto unlock_out;
++		}
+ 		INIT_LIST_HEAD(&dir_node->children_names);
+ 		hash_add_rcu(zeromount_dirs_ht, &dir_node->node, hash);
+ 		atomic_inc(&zeromount_dirs_count);
+@@ -1037,6 +1061,10 @@
+ 		child = kzalloc(sizeof(*child), GFP_ATOMIC);
+ 		if (child) {
+ 			child->name = kstrdup(name, GFP_ATOMIC);
++			if (!child->name) {
++				kfree(child);
++				goto unlock_out;
++			}
+ 			child->d_type = (type == DT_DIR) ? 4 : 8;
+ 			list_add_tail_rcu(&child->list,
+ 					  &dir_node->children_names);
+@@ -1426,6 +1454,8 @@
+ static long zeromount_ioctl(struct file *filp, unsigned int cmd,
+ 			    unsigned long arg)
+ {
++	long ret;
++
+ 	if (_IOC_TYPE(cmd) != ZEROMOUNT_MAGIC_CODE)
+ 		return -ENOTTY;
+ 
+@@ -1434,22 +1464,28 @@
+ 			return -EPERM;
+ 	}
+ 
++	if (mutex_lock_interruptible(&zeromount_ioctl_lock))
++		return -ERESTARTSYS;
++
+ 	switch (cmd) {
+-	case ZEROMOUNT_IOC_GET_VERSION:	return ZEROMOUNT_VERSION;
+-	case ZEROMOUNT_IOC_ADD_RULE:	return zeromount_ioctl_add_rule(arg);
+-	case ZEROMOUNT_IOC_DEL_RULE:	return zeromount_ioctl_del_rule(arg);
+-	case ZEROMOUNT_IOC_CLEAR_ALL:	return zeromount_ioctl_clear_rules();
+-	case ZEROMOUNT_IOC_ADD_UID:	return zeromount_ioctl_add_uid(arg);
+-	case ZEROMOUNT_IOC_DEL_UID:	return zeromount_ioctl_del_uid(arg);
+-	case ZEROMOUNT_IOC_GET_LIST:	return zeromount_ioctl_list_rules(arg);
+-	case ZEROMOUNT_IOC_ENABLE:	return zeromount_ioctl_enable();
+-	case ZEROMOUNT_IOC_DISABLE:	return zeromount_ioctl_disable();
++	case ZEROMOUNT_IOC_GET_VERSION:	ret = ZEROMOUNT_VERSION; break;
++	case ZEROMOUNT_IOC_ADD_RULE:	ret = zeromount_ioctl_add_rule(arg); break;
++	case ZEROMOUNT_IOC_DEL_RULE:	ret = zeromount_ioctl_del_rule(arg); break;
++	case ZEROMOUNT_IOC_CLEAR_ALL:	ret = zeromount_ioctl_clear_rules(); break;
++	case ZEROMOUNT_IOC_ADD_UID:	ret = zeromount_ioctl_add_uid(arg); break;
++	case ZEROMOUNT_IOC_DEL_UID:	ret = zeromount_ioctl_del_uid(arg); break;
++	case ZEROMOUNT_IOC_GET_LIST:	ret = zeromount_ioctl_list_rules(arg); break;
++	case ZEROMOUNT_IOC_ENABLE:	ret = zeromount_ioctl_enable(); break;
++	case ZEROMOUNT_IOC_DISABLE:	ret = zeromount_ioctl_disable(); break;
+ 	case ZEROMOUNT_IOC_REFRESH:
+ 		zeromount_force_refresh_all();
+-		return 0;
+-	case ZEROMOUNT_IOC_GET_STATUS:	return atomic_read(&zeromount_enabled);
+-	default:			return -EINVAL;
+-	}
++		ret = 0;
++		break;
++	case ZEROMOUNT_IOC_GET_STATUS:	ret = atomic_read(&zeromount_enabled); break;
++	default:			ret = -EINVAL; break;
++	}
++	mutex_unlock(&zeromount_ioctl_lock);
++	return ret;
+ }
+ 
+ static struct kobject *zeromount_kobj;
+--- a/fs/readdir.c
++++ b/fs/readdir.c
+@@ -442,7 +442,7 @@
+ 	buf.sb = f.file->f_inode->i_sb;
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ #ifdef CONFIG_ZEROMOUNT
+-	if (f.file->f_pos >= ZEROMOUNT_MAGIC_POS) {
++	if (zeromount_is_injected_pos(f.file)) {
+ 		error = 0;
+ 		goto zm_empty_read;
+ 	}
+@@ -457,9 +457,10 @@
+                 void __user *cursor = dirent;
+                 int remaining = buf.count;
+ 
+-                zeromount_inject_dents64(f.file, &cursor, &remaining,
+-                                         &f.file->f_pos);
+-                error = buf.count - remaining;
++                error = zeromount_inject_dents64(f.file, &cursor, &remaining,
++                                                &f.file->f_pos);
++                if (!error)
++                        error = buf.count - remaining;
+                 goto zm_done;
+         }
+ #endif
+--- a/include/linux/zeromount.h
++++ b/include/linux/zeromount.h
+@@ -86,6 +86,7 @@
+ #define ZM_FLAG_ACTIVE		(1 << 0)
+ #define ZM_FLAG_IS_DIR		(1 << 7)
+ #define ZEROMOUNT_MAGIC_POS	0x7000000000000000ULL
++#define ZEROMOUNT_COOKIE_END	(ZEROMOUNT_MAGIC_POS + (1ULL << 20))
+ 
+ #define ZEROMOUNT_IOC_MAGIC	ZEROMOUNT_MAGIC_CODE
+ #define ZEROMOUNT_IOC_ADD_RULE	_IOW(ZEROMOUNT_IOC_MAGIC, 1, struct zeromount_ioctl_data)
+@@ -157,11 +158,12 @@
+ char *zeromount_resolve_path(const char *pathname);
+ char *zeromount_build_absolute_path(int dfd, const char *name);
+ struct filename *zeromount_getname_hook(struct filename *name);
+-void zeromount_inject_dents_common(struct file *file, void __user **dirent,
++bool zeromount_is_injected_pos(struct file *file);
++int zeromount_inject_dents_common(struct file *file, void __user **dirent,
+ 				   int *count, loff_t *pos, int compat);
+-void zeromount_inject_dents64(struct file *file, void __user **dirent,
++int zeromount_inject_dents64(struct file *file, void __user **dirent,
+ 			      int *count, loff_t *pos);
+-void zeromount_inject_dents(struct file *file, void __user **dirent,
++int zeromount_inject_dents(struct file *file, void __user **dirent,
+ 			    int *count, loff_t *pos);
+ char *zeromount_get_virtual_path_for_inode(struct inode *inode);
+ char *zeromount_get_static_vpath(struct inode *inode);
+@@ -178,12 +180,13 @@
+ static inline char *zeromount_resolve_path(const char *p) { return NULL; }
+ static inline char *zeromount_build_absolute_path(int dfd, const char *name) { return NULL; }
+ static inline struct filename *zeromount_getname_hook(struct filename *name) { return name; }
+-static inline void zeromount_inject_dents_common(struct file *f, void __user **d,
+-						 int *c, loff_t *p, int compat) {}
+-static inline void zeromount_inject_dents64(struct file *f, void __user **d,
+-					    int *c, loff_t *p) {}
+-static inline void zeromount_inject_dents(struct file *f, void __user **d,
+-					  int *c, loff_t *p) {}
++static inline bool zeromount_is_injected_pos(struct file *f) { return false; }
++static inline int zeromount_inject_dents_common(struct file *f, void __user **d,
++						 int *c, loff_t *p, int compat) { return 0; }
++static inline int zeromount_inject_dents64(struct file *f, void __user **d,
++					    int *c, loff_t *p) { return 0; }
++static inline int zeromount_inject_dents(struct file *f, void __user **d,
++					  int *c, loff_t *p) { return 0; }
+ static inline char *zeromount_get_virtual_path_for_inode(struct inode *inode) { return NULL; }
+ static inline char *zeromount_get_static_vpath(struct inode *inode) { return NULL; }
+ static inline void zeromount_spoof_mmap_metadata(struct inode *inode,
