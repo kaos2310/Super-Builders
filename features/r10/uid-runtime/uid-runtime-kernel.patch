@@ -1,0 +1,432 @@
+diff --git a/fs/notify/fdinfo.c b/fs/notify/fdinfo.c
+--- a/fs/notify/fdinfo.c
++++ b/fs/notify/fdinfo.c
+@@ -124,7 +124,7 @@
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ 
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+-		if (likely(susfs_is_current_proc_umounted())) {
++		if (likely(susfs_uid_gate_current() && susfs_is_current_proc_umounted())) {
+ 			struct mount *mnt = real_mount(file->f_path.mnt);
+ 			if (mnt->mnt_id >= DEFAULT_KSU_MNT_ID) {
+ 				struct path path;
+diff --git a/fs/proc/bootconfig.c b/fs/proc/bootconfig.c
+--- a/fs/proc/bootconfig.c
++++ b/fs/proc/bootconfig.c
+@@ -9,6 +9,9 @@
+ #include <linux/seq_file.h>
+ #include <linux/bootconfig.h>
+ #include <linux/slab.h>
++#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
++#include <linux/susfs_uid_gate.h>
++#endif
+ 
+ static char *saved_boot_config;
+ 
+@@ -20,7 +23,7 @@
+ static int boot_config_proc_show(struct seq_file *m, void *v)
+ {
+ #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+-	if (static_key_enabled(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
++	if (susfs_uid_gate_current() && static_key_enabled(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {
+ 		if (saved_boot_config) {
+ 			susfs_spoof_cmdline_or_bootconfig(m);
+ 			return 0;
+diff --git a/fs/proc/fd.c b/fs/proc/fd.c
+--- a/fs/proc/fd.c
++++ b/fs/proc/fd.c
+@@ -83,7 +83,7 @@
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ 
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+-	if (likely(susfs_is_current_proc_umounted())) {
++	if (likely(susfs_uid_gate_current() && susfs_is_current_proc_umounted())) {
+ 		struct mount *mnt = real_mount(file->f_path.mnt);
+ 		if (mnt->mnt_id >= DEFAULT_KSU_MNT_ID) {
+ 			struct path path;
+diff --git a/fs/proc_namespace.c b/fs/proc_namespace.c
+--- a/fs/proc_namespace.c
++++ b/fs/proc_namespace.c
+@@ -256,6 +256,9 @@
+ 	struct super_block *sb = mnt_path.dentry->d_sb;
+ 	int err;
+ 
++	if (!susfs_uid_gate_current())
++		return show_vfsmnt(m, mnt);
++
+ 	if (r->mnt_id >= DEFAULT_KSU_MNT_ID)
+ 		return 0;
+ 
+@@ -292,6 +295,9 @@
+ 	struct super_block *sb = mnt->mnt_sb;
+ 	struct path mnt_path = { .dentry = mnt->mnt_root, .mnt = mnt };
+ 	int err;
++
++	if (!susfs_uid_gate_current())
++		return show_mountinfo(m, mnt);
+ 
+ 	if (r->mnt_id >= DEFAULT_KSU_MNT_ID)
+ 		return 0;
+@@ -358,6 +364,9 @@
+ 	struct super_block *sb = mnt_path.dentry->d_sb;
+ 	int err;
+ 
++	if (!susfs_uid_gate_current())
++		return show_vfsstat(m, mnt);
++
+ 	if (r->mnt_id >= DEFAULT_KSU_MNT_ID)
+ 		return 0;
+ 
+diff --git a/fs/statfs.c b/fs/statfs.c
+--- a/fs/statfs.c
++++ b/fs/statfs.c
+@@ -151,7 +151,7 @@
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ 
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+-	if (likely(susfs_is_current_proc_umounted())) {
++	if (likely(susfs_uid_gate_current() && susfs_is_current_proc_umounted())) {
+ 		struct vfsmount *no_sus_vfsmnt = NULL;
+ 		no_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path->mnt);
+ 		if (path->mnt == no_sus_vfsmnt) {
+diff --git a/fs/susfs.c b/fs/susfs.c
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -34,6 +34,7 @@
+ #include <linux/hashtable.h>
+ 
+ extern bool susfs_is_current_ksu_domain(void);
++#include "susfs_runtime_impl.h"
+ extern void setup_selinux(const char *domain, struct cred *cred);
+ extern struct cred *ksu_cred;
+ extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);
+@@ -301,6 +302,9 @@
+ 	unsigned int uid;
+ 	long len;
+ 
++	if (!susfs_runtime_enabled(SUSFS_RT_UNICODE) || !susfs_uid_gate_current())
++		return false;
++
+ 	if (!filename)
+ 		return false;
+ 
+@@ -362,6 +366,9 @@
+ {
+ 	struct susfs_hidden_name_entry *entry;
+ 	u32 key;
++
++	if (!susfs_runtime_enabled(SUSFS_RT_HIDDEN_NAME) || !susfs_uid_gate_current())
++		return false;
+ 
+ 	if (!caller_uid)
+ 		return false;
+@@ -483,6 +490,9 @@
+ {
+ 	struct susfs_hidden_ino_entry *entry;
+ 	u32 key = hash_long(ino ^ (unsigned long)sb, 10);
++
++	if (!susfs_runtime_enabled(SUSFS_RT_HIDDEN_NAME) || !susfs_uid_gate_current())
++		return false;
+ 
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(susfs_hidden_inos, entry, node, key) {
+@@ -654,6 +664,9 @@
+ {
+ 	uid_t uid = current_uid().val % 100000;
+ 	struct fuse_inode *fi = NULL;
++
++	if (!susfs_uid_gate_current())
++		return false;
+ 
+ 	if (uid < 10000) {
+ 		return false;
+@@ -1399,6 +1412,9 @@
+ __attribute__((hot)) bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse) {
+ 	struct fuse_inode *fi = NULL;
+ 
++	if (!susfs_uid_gate_current())
++		return false;
++
+ 	if (!inode)
+ 		return false;
+ 	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+@@ -1429,6 +1445,9 @@
+ 	unsigned long target_ino = 0;
+ 	dev_t target_dev = 0;
+ 	bool is_fuse = false;
++
++	if (!susfs_uid_gate_current())
++		return;
+ 
+ 	switch (result_mask) {
+ 		case STATX_SUS_KSTAT:
+@@ -1494,6 +1513,9 @@
+ 	dev_t target_dev = 0;
+ 	bool is_fuse = false;
+ 
++	if (!susfs_uid_gate_current())
++		return;
++
+ 	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+ 		fi = get_fuse_inode(inode);
+ 		if (!fi || !fi->inode.i_mapping) {
+@@ -1534,6 +1556,9 @@
+ 	struct st_susfs_sus_kstat_hlist *entry = NULL;
+ 	struct inode *target_inode = inode;
+ 
++	if (!susfs_uid_gate_current())
++		return -EINVAL;
++
+ 	if (*is_fuse)
+ 		target_inode = &get_fuse_inode(inode)->inode;
+ 
+@@ -1553,6 +1578,9 @@
+ 
+ void susfs_sus_kstat_spoof_inotify_fdinfo(unsigned long *out_target_ino, dev_t *out_target_dev) {
+ 	struct st_susfs_sus_kstat_hlist *entry = NULL;
++
++	if (!susfs_uid_gate_current())
++		return;
+ 
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
+@@ -1570,6 +1598,9 @@
+ 
+ void susfs_sus_kstat_spoof_proc_fd_seq_show(int *out_target_mnt_id, unsigned long *out_target_ino, dev_t target_dev) {
+ 	struct st_susfs_sus_kstat_hlist *entry = NULL;
++
++	if (!susfs_uid_gate_current())
++		return;
+ 
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
+@@ -1775,6 +1806,9 @@
+ 
+ void susfs_spoof_uname(struct new_utsname* tmp) {
+ 	unsigned seq;
++
++	if (!susfs_uid_gate_current())
++		return;
+ 
+ 	do {
+ 		seq = read_seqbegin(&susfs_uname_seqlock);
+@@ -2703,6 +2737,12 @@
+ 	}
+ 
+ 	buf_ptr = info->enabled_features;
++
++#ifdef CONFIG_KSU_SUSFS_UID_GATED_HIDING
++	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_UID_GATED_HIDING\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
++	if (info->err) goto out_copy_to_user;
++	buf_ptr = info->enabled_features + copied_size;
++#endif
+ 
+ #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ 	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_SUS_PATH\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
+diff --git a/fs/susfs_runtime_impl.h b/fs/susfs_runtime_impl.h
+new file mode 100644
+--- /dev/null
++++ b/fs/susfs_runtime_impl.h
+@@ -0,0 +1,100 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Included by fs/susfs.c; existing authorization and consumer rules remain. */
++#ifndef SUSFS_RUNTIME_TEST
++#include <linux/susfs_runtime.h>
++#include <linux/capability.h>
++#include <linux/user_namespace.h>
++#endif
++
++#ifdef CONFIG_KSU_SUSFS_UID_GATED_HIDING
++#define RT_HAVE_UID SUSFS_RT_UID_GATE
++#else
++#define RT_HAVE_UID 0U
++#endif
++#ifdef CONFIG_KSU_SUSFS_HIDDEN_NAME
++#define RT_HAVE_NAME SUSFS_RT_HIDDEN_NAME
++#else
++#define RT_HAVE_NAME 0U
++#endif
++#ifdef CONFIG_KSU_SUSFS_UNICODE_FILTER
++#define RT_HAVE_UNICODE SUSFS_RT_UNICODE
++#else
++#define RT_HAVE_UNICODE 0U
++#endif
++/* SUSFS 2.4.0 removes symbols at link time. Runtime toggling is unsupported. */
++#define RT_HAVE_SYMBOLS 0U
++#define RT_SUPPORTED (RT_HAVE_UID | RT_HAVE_NAME | RT_HAVE_UNICODE | RT_HAVE_SYMBOLS)
++
++static DEFINE_MUTEX(susfs_runtime_lock);
++static unsigned int susfs_runtime_mask = RT_SUPPORTED;
++static unsigned int susfs_runtime_generation = 1U;
++
++bool susfs_runtime_enabled(unsigned int bit)
++{
++    return (READ_ONCE(susfs_runtime_mask) & bit) != 0;
++}
++EXPORT_SYMBOL_GPL(susfs_runtime_enabled);
++
++int susfs_runtime_handle(unsigned int command, void __user *argument)
++{
++    struct susfs_runtime_request request;
++    unsigned int next_mask, next_generation;
++    int result = 0;
++
++    BUILD_BUG_ON(sizeof(request) != SUSFS_RUNTIME_SIZE);
++    /* Real/effective global root, init-userns capability and the su domain. */
++    if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
++        !uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
++        !ns_capable(&init_user_ns, CAP_SYS_ADMIN) ||
++        !susfs_is_current_ksu_domain())
++        return -EPERM;
++    if (copy_from_user(&request, argument, sizeof(request)))
++        return -EFAULT;
++    if (request.magic != SUSFS_RUNTIME_MAGIC ||
++        request.version != SUSFS_RUNTIME_VERSION ||
++        request.size != sizeof(request) || request.reserved || request.reserved2 ||
++        request.supported || request.enabled || request.generation)
++        return -EINVAL;
++    if (command != CMD_SUSFS_RUNTIME_GET && command != CMD_SUSFS_RUNTIME_SET)
++        return -EOPNOTSUPP;
++    if (command == CMD_SUSFS_RUNTIME_GET &&
++        (request.mask || request.values || request.expected_generation))
++        return -EINVAL;
++    if (command == CMD_SUSFS_RUNTIME_SET &&
++        (!request.mask || (request.mask & ~RT_SUPPORTED) ||
++         (request.values & ~request.mask)))
++        return -EINVAL;
++
++    mutex_lock(&susfs_runtime_lock);
++    next_mask = susfs_runtime_mask;
++    next_generation = susfs_runtime_generation;
++    if (command == CMD_SUSFS_RUNTIME_SET) {
++        if (request.expected_generation != next_generation) {
++            result = -EAGAIN;
++            goto unlock;
++        }
++        next_mask = (next_mask & ~request.mask) | request.values;
++        if (next_mask != susfs_runtime_mask) {
++            if (next_generation == 0xffffffffU) {
++                result = -EOVERFLOW;
++                goto unlock;
++            }
++            next_generation++;
++        }
++    }
++    request.supported = RT_SUPPORTED;
++    request.enabled = next_mask;
++    request.generation = next_generation;
++    request.error = 0;
++    /* An unwritable response buffer must never commit a state change. */
++    if (copy_to_user(argument, &request, sizeof(request))) {
++        result = -EFAULT;
++        goto unlock;
++    }
++    WRITE_ONCE(susfs_runtime_mask, next_mask);
++    susfs_runtime_generation = next_generation;
++unlock:
++    mutex_unlock(&susfs_runtime_lock);
++    return result;
++}
++EXPORT_SYMBOL_GPL(susfs_runtime_handle);
+diff --git a/include/linux/susfs_def.h b/include/linux/susfs_def.h
+--- a/include/linux/susfs_def.h
++++ b/include/linux/susfs_def.h
+@@ -5,6 +5,7 @@
+ #include <linux/bitops.h>
+ #include <linux/bitmap.h>
+ #include <linux/string.h>
++#include <linux/susfs_uid_gate.h>
+ 
+ /********/
+ /* ENUM */
+@@ -158,6 +159,7 @@
+ }
+ 
+ #define SUSFS_IS_INODE_SUS_MAP(inode) \
++		susfs_uid_gate_current() && \
+ 		inode && inode->i_mapping && \
+ 		unlikely(test_bit(AS_FLAGS_SUS_MAP, &inode->i_mapping->flags)) && \
+ 		susfs_is_current_proc_umounted_app()
+diff --git a/include/linux/susfs_runtime.h b/include/linux/susfs_runtime.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/susfs_runtime.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef LINUX_SUSFS_RUNTIME_H
++#define LINUX_SUSFS_RUNTIME_H
++#include <linux/susfs_runtime_abi.h>
++#include <linux/types.h>
++#ifdef CONFIG_KSU_SUSFS
++bool susfs_runtime_enabled(unsigned int bit);
++int susfs_runtime_handle(unsigned int command, void __user *argument);
++#endif
++#endif
+diff --git a/include/linux/susfs_runtime_abi.h b/include/linux/susfs_runtime_abi.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/susfs_runtime_abi.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef SUSFS_RUNTIME_ABI_H
++#define SUSFS_RUNTIME_ABI_H
++#ifdef __KERNEL__
++#include <linux/types.h>
++#else
++typedef unsigned int __u32;
++typedef int __s32;
++#endif
++#define SUSFS_RUNTIME_MAGIC 0x53525431U
++#define SUSFS_RUNTIME_VERSION 1U
++#define SUSFS_RUNTIME_SIZE 48U
++#define CMD_SUSFS_RUNTIME_GET 0x60040U
++#define CMD_SUSFS_RUNTIME_SET 0x60041U
++#define SUSFS_RT_UID_GATE 1U
++#define SUSFS_RT_HIDDEN_NAME 2U
++#define SUSFS_RT_UNICODE 4U
++#define SUSFS_RT_SYMBOLS 8U
++#define SUSFS_RT_ALL 15U
++struct susfs_runtime_request {
++    __u32 magic, version, size;
++    __u32 supported, enabled;
++    __u32 mask, values, expected_generation;
++    __u32 generation, reserved;
++    __s32 error;
++    __u32 reserved2;
++};
++#endif
+diff --git a/include/linux/susfs_uid_gate.h b/include/linux/susfs_uid_gate.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/susfs_uid_gate.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_SUSFS_UID_GATE_H
++#define _LINUX_SUSFS_UID_GATE_H
++
++#include <linux/cred.h>
++#include <linux/susfs_runtime.h>
++
++/* An additional consumer-side restriction, never an authorization decision.
++ * Use the kernel real UID, not a user-namespace-mapped or effective UID.
++ * Android reserves 100000 UIDs per user; app, SDK-sandbox and isolated
++ * identities have app-id >= 10000. System identities in EVERY user bypass.
++ */
++static inline bool susfs_uid_gate_for_uid(unsigned int uid)
++{
++#ifdef CONFIG_KSU_SUSFS_UID_GATED_HIDING
++	if (!susfs_runtime_enabled(SUSFS_RT_UID_GATE))
++		return true; /* Legacy ungated consumers; does not change root authorization. */
++	return uid != (unsigned int)-1 && uid % 100000U >= 10000U;
++#else
++	(void)uid;
++	return true;
++#endif
++}
++
++static inline bool susfs_uid_gate_current(void)
++{
++	return susfs_uid_gate_for_uid(current_uid().val);
++}
++
++#endif /* _LINUX_SUSFS_UID_GATE_H */
