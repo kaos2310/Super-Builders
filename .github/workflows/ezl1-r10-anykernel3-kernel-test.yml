@@ -74,8 +74,11 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/r10-final-audit";rel="$GITHUB_WORKSPACE/features/r10/release"
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends zstd
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update -qq
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends zstd
+          fi
+          zstd --version
           python3 "$rel/verify-stock-abi.py" --modules "$work/modules" --provenance "$work/stock-provenance.json" --symvers "$work/Module.symvers" --output "$work/EZL1-STOCK-ABI.json"
           python3 - "$work" <<'PY'
           import hashlib,json,sys
