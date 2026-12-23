@@ -35,6 +35,7 @@ case('normal_exact_ezl1',stock,True)
 case('orangefox_missing_pda_csc_exact_ezl1',fox,True)
 byh4={**fox,'ro.boot.bootloader':'S928BXXS4BYH4','ro.bootloader':'S928BXXS4BYH4'}
 case('actual_adb_snapshot_mixed_bootloader',byh4,True)
+case('exact_failed_R3_source_boot',byh4,True,__hash='b63d37ebc77b0e25c9b670966fa59fbbf8f582ced89c43da1338cbec9f27b40d')
 case('byh4_wrong_boot_digest',byh4,False,'source boot hash differs',__hash='0'*64)
 case('byh4_wrong_boot_capacity',byh4,False,'boot partition capacity differs',__capacity='33554432')
 case('byh4_wrong_target_partition',byh4,False,'boot target differs',__target='/dev/block/other')
@@ -70,12 +71,14 @@ for name,props,expected,message in cases:
         mock+='sha256sum() { return 1; }\n'
     else:
         mock+='sha256sum() { printf "%s  /dev/block/by-name/boot\\n" '+shlex.quote(props.get('__hash','b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668'))+'; }\n'
-    p=subprocess.run(['sh','-c',mock+guard+'\nprintf "GUARD-PASS\\n"\n'],capture_output=True,text=True,timeout=10)
+    p=subprocess.run(['sh','-c',mock+guard+'\nprintf "GUARD-PASS\\nCMDLINE-MODE=%s\\n" "$r10_cmdline_mode"\n'],capture_output=True,text=True,timeout=10)
     passed=p.returncode==0 and 'GUARD-PASS' in p.stdout
     assert passed==expected,(name,p.returncode,p.stdout,p.stderr)
     if not expected:
         assert p.returncode==91 and message in p.stdout and 'GUARD-PASS' not in p.stdout,(name,p.stdout)
     if name=='actual_adb_snapshot_mixed_bootloader':
         assert 'Firmware identity confirmed using OrangeFox ROM metadata.' in p.stdout and 'BYH4/EZL1 exact source boot verified' in p.stdout
+    if name=='exact_failed_R3_source_boot':
+        assert 'CMDLINE-MODE=restore_failed_r3' in p.stdout
     report.append({'case':name,'expected_allow':expected,'observed_allow':passed,'passed':True,'output':p.stdout.strip()})
 print(json.dumps({'guard_tests_passed':True,'cases':report,'physical_flash_tested':False},indent=2))

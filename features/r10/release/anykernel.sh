@@ -110,6 +110,7 @@ boot_csc=$(r10_prop ro.boot.sales_code)
 # Accept the exact stock EZL1 bootloader or the separately audited
 # BYH4/EZL1 configuration. BYH4 is allowed only with matching boot
 # properties and the exact previously inspected source boot partition.
+r10_cmdline_mode=preserve
 s928b_bl=$(r10_prop ro.boot.bootloader)
 legacy_bl=$(r10_prop ro.bootloader)
 [ -n "$s928b_bl" ] || s928b_bl="$legacy_bl"
@@ -135,8 +136,11 @@ elif [ "$s928b_bl" = "S928BXXS4BYH4" ]; then
     r10_digest=$(sha256sum "$r10_boot" 2>/dev/null) ||
         abort "  -> Cannot verify BYH4 source boot image."
     r10_digest=${r10_digest%% *}
-    [ "$r10_digest" = "b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668" ] ||
-        abort "  -> BYH4 source boot hash differs from audited EZL1 baseline."
+    case "$r10_digest" in
+        b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668) r10_cmdline_mode=stock_empty ;;
+        b63d37ebc77b0e25c9b670966fa59fbbf8f582ced89c43da1338cbec9f27b40d) r10_cmdline_mode=restore_failed_r3 ;;
+        *) abort "  -> BYH4 source boot hash differs from audited EZL1 baseline or failed R3." ;;
+    esac
     ui_print "  -> BYH4/EZL1 exact source boot verified; no bootloader update."
 else
     abort "  -> Unverified bootloader: ${s928b_bl:-unknown}. No boot image written."
@@ -147,54 +151,49 @@ ui_print "  -> Firmware target SM-S928B S928BXXS6EZL1 (EUX)."
 # boot install
 split_boot
 
-# Remove invalid standalone values left by older S928B AnyKernel ZIPs.
-# Android GKI bootconfig lives in vendor_boot and is deliberately not
-# modified here; this helper only edits the boot image kernel cmdline.
-sanitize_s928b_cmdline() {
-    local cmdfile header_mode=0
+# BEGIN R4 STOCK CMDLINE POLICY
+# EZL1 stock and R10 both have KASAN enabled in their embedded config.
+# The failed R3 added kasan=off and log_buf_len=4M despite an empty stock
+# boot cmdline. Do not copy earlier EZJB command-line mutations.
+if [ "$r10_cmdline_mode" != "preserve" ]; then
     if [ -f "$SPLITIMG/cmdline.txt" ]; then
-        cmdfile="$SPLITIMG/cmdline.txt"
+        r10_cmdline_file="$SPLITIMG/cmdline.txt"
+        r10_cmdline=$(cat "$r10_cmdline_file")
+        r10_header_mode=0
+    elif [ -f "$SPLITIMG/header" ]; then
+        r10_cmdline_file="$SPLITIMG/header"
+        [ "$(grep -c '^cmdline=' "$r10_cmdline_file")" = 1 ] ||
+            abort "  -> Cannot identify unique boot cmdline."
+        r10_cmdline=$(sed -n 's/^cmdline=//p' "$r10_cmdline_file")
+        r10_header_mode=1
     else
-        cmdfile="$AKHOME/cmdtmp"
-        header_mode=1
-        grep "^cmdline=" "$SPLITIMG/header" | cut -d= -f2- > "$cmdfile"
+        abort "  -> Missing boot cmdline metadata."
     fi
-    awk '{
-        output = ""
-        for (i = 1; i <= NF; i++) {
-            if ($i != "off" && $i != "4M")
-                output = output (output ? " " : "") $i
-        }
-        print output
-    }' "$cmdfile" > "$cmdfile.clean"
-    mv -f "$cmdfile.clean" "$cmdfile"
-    if [ "$header_mode" = 1 ]; then
-        sed -i "s|^cmdline=.*|cmdline=$(cat "$cmdfile")|" "$SPLITIMG/header"
-        rm -f "$cmdfile"
-    fi
-}
-sanitize_s928b_cmdline
-ui_print "  -> Removed invalid standalone off/4M cmdline tokens"
-
-# S928B daily: remove forced CPUFreq governor policy.
-# This artifact is e3q-specific; do not rely on recovery properties.
-# Samsung PowerHAL/WALT selects the runtime governor after boot.
-patch_cmdline "cpufreq.default_governor=" ""
-ui_print "  -> Removed forced CPUFreq default governor"
-
-# Boot-only package: retain existing /data/adb module settings. They can
-# be reviewed separately after the kernel boots; do not mutate them here.
-
-# Do not preserve Samsung's explicit KPTI disable. With
-# CONFIG_UNMAP_KERNEL_AT_EL0=y the kernel selects its safe default.
-patch_cmdline "kpti=" ""
-ui_print "  -> Removed explicit kpti=0 override"
-
-# KASAN is compiled out; retain cmdline cleanup for older boot images.
-# kasan_flag_enabled is supplied by an inactive ABI-compatible stub.
-patch_cmdline "kasan=" "kasan=off"
-patch_cmdline "log_buf_len=" "log_buf_len=4M"
-ui_print "  -> KASAN compiled out; inactive GKI KMI stub retained"
+    case "$r10_cmdline_mode" in
+        stock_empty)
+            [ -z "$r10_cmdline" ] ||
+                abort "  -> Original EZL1 cmdline differs from verified empty baseline."
+            ;;
+        restore_failed_r3)
+            [ "$r10_cmdline" = "kasan=off log_buf_len=4M" ] ||
+                abort "  -> Failed R3 cmdline differs from verified state."
+            if [ "$r10_header_mode" = 1 ]; then
+                sed -i 's/^cmdline=.*$/cmdline=/' "$r10_cmdline_file" ||
+                    abort "  -> Could not restore stock cmdline."
+                [ "$(grep -c '^cmdline=$' "$r10_cmdline_file")" = 1 ] ||
+                    abort "  -> Stock cmdline restoration failed."
+            else
+                : > "$r10_cmdline_file" || abort "  -> Could not restore stock cmdline."
+                [ ! -s "$r10_cmdline_file" ] || abort "  -> Stock cmdline restoration failed."
+            fi
+            ;;
+        *) abort "  -> Unexpected cmdline mode." ;;
+    esac
+    ui_print "  -> Verified empty EZL1 stock boot cmdline; no forced KASAN or log settings."
+else
+    ui_print "  -> Preserving existing boot cmdline."
+fi
+# END R4 STOCK CMDLINE POLICY
 
 if [ -f "$SPLITIMG/ramdisk.cpio" ]; then
     unpack_ramdisk

@@ -1,0 +1,20 @@
+{
+  "scope": "R4 diagnostic of known R3 boot cmdline discrepancy; root cause not proven",
+  "observed_r3_bootloop": true,
+  "reset_dump": "watchdog reset; no attributable R10 kernel panic trace available",
+  "userspace_zeromount_module_disabled_at_recovery": true,
+  "old_zeromount_lkm_files_present": true,
+  "original_boot_sha256": "b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668",
+  "r3_failed_boot_sha256": "b63d37ebc77b0e25c9b670966fa59fbbf8f582ced89c43da1338cbec9f27b40d",
+  "r10_image_sha256": "9a864b9a48139a4ecc9f861545974d86e42953a2f0e9e62f178db40c50cf9303",
+  "original_cmdline": "",
+  "failed_r3_cmdline": "kasan=off log_buf_len=4M",
+  "stock_config_kasan_hw_tags": true,
+  "r10_config_kasan_hw_tags": true,
+  "stock_cmdline_roundtrip_passed": true,
+  "repack_kernel_hash_unchanged": true,
+  "boot_partition_unchanged": true,
+  "r4_physical_boot_tested": false,
+  "bootloader_update": false,
+  "diagnostic_scope": "Only restore confirmed stock command line; identical kernel Image and KPM payload. No module settings changed. If still bootloop, isolate linked kernel versus post-link KPM transformation."
+}

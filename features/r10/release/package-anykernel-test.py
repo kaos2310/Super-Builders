@@ -63,11 +63,15 @@ def main():
       'scope':'explicitly authorized kernel-only test ZIP, not the complete release','test_build':True,'full_release_ready':False,
       'installer_boot_only':True,'module_settings_changed_by_installer':False,
       'accepted_bootloaders':['S928BXXS6EZL1','S928BXXS4BYH4'],'orangefox_rom_identity_fallback':True,
-      'byh4_source_boot_sha256':'b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668','byh4_repack_preflight_passed':True,'byh4_physical_boot_tested':False,'bootloader_update_included':False
+      'byh4_source_boot_sha256':'b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668','byh4_repack_preflight_passed':True,'byh4_physical_boot_tested':False,'bootloader_update_included':False,
+      'r4_diagnostic_only':True,'r4_stock_cmdline_restore_roundtrip_passed':True,'r3_failed_boot_sha256':'b63d37ebc77b0e25c9b670966fa59fbbf8f582ced89c43da1338cbec9f27b40d','r10_r3_physical_boot_failed':True,'r4_physical_boot_tested':False
     }
     evidence=load(Path(__file__).with_name('byh4-adb-preflight.json'))
     require(evidence['r10_image_sha256']==receipt['image_sha256'] and evidence['source_boot_sha256']==receipt['byh4_source_boot_sha256'] and evidence['repack_roundtrip_passed'] is True and evidence['actual_adb_target_guard_passed'] is True and evidence['boot_partition_unchanged'] is True and evidence['r10_physical_boot_tested'] is False,'BYH4 preflight evidence mismatch')
     (stage/'BYH4-ADB-PREFLIGHT.json').write_text(json.dumps(evidence,indent=2)+'\n')
+    r4=load(Path(__file__).with_name('r4-bootloop-diagnostic.json'))
+    require(r4['r10_image_sha256']==receipt['image_sha256'] and r4['r3_failed_boot_sha256']==receipt['r3_failed_boot_sha256'] and r4['stock_cmdline_roundtrip_passed'] is True and r4['boot_partition_unchanged'] is True and r4['r4_physical_boot_tested'] is False,'R4 diagnostic evidence mismatch')
+    (stage/'R4-BOOTLOOP-DIAGNOSTIC.json').write_text(json.dumps(r4,indent=2)+'\n')
     (stage/'FIRMWARE-TARGET.json').write_text(json.dumps(receipt,indent=2)+'\n')
     (stage/'TEST-SCOPE.txt').write_text(
        'KAOSLAB R10 KERNEL TEST ONLY\n'
@@ -78,7 +82,8 @@ def main():
        'Existing module settings are not altered by the installer. Existing incompatible modules can still cause boot problems.\n'
        'The runtime SUSFS symbol switch is unsupported. Not an all-functions final release.\n'
        'Keep a verified original boot backup and a recovery path before testing. The installer refuses mismatched or unavailable device identification.\n'
-       'OrangeFox ROM metadata fallback requires matching incremental and fingerprint. BYH4 is allowed only for the exact audited EZL1 source boot hash, capacity and unlocked state. No bootloader update. Physical R10 boot not tested.\n'
+       'OrangeFox ROM metadata requires matching firmware and CSC. BYH4 accepts only the verified original EZL1 boot or exact failed R3 boot hash, capacity and unlocked state. No bootloader update.\n'
+       'R3 physically bootlooped. R4 restores stock boot cmdline; the kernel Image is unchanged. RAM-only repack verified, R4 physical boot untested and no root cause proven.\n'
     )
     paths={x.relative_to(stage).as_posix() for x in stage.rglob('*') if x.is_file()}
     require(not any(x.endswith(('.ko','.ko.gz','.ko.xz','.ko.zst','.zip')) or x.startswith('modules/') for x in paths),'Unexpected bundled external module')

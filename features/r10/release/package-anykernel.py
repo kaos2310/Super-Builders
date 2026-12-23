@@ -27,7 +27,9 @@ def template_check(template,manifest,script):
         require(x in content,"Installer safety invariant missing: "+x)
     require(content.index('# BEGIN R10 TARGET GUARD') < content.index('[ "$s928b_csc" = "EUX" ]') < content.index('[ "$s928b_bl" = "S928BXXS6EZL1" ]') < content.index('# END R10 TARGET GUARD') < content.index("\nsplit_boot\n"),"Flash guard ordering")
     require("S928BXXU6EZJB" not in content and "/data/adb/" not in content,"Wrong firmware or persistent module mutation")
-    require('patch_cmdline "kpti=" "kpti=0"' not in content,"KPTI disable forbidden")
+    require('patch_cmdline ' not in content,"R4 must not append legacy boot cmdline overrides")
+    require(content.index('\nsplit_boot\n') < content.index('# BEGIN R4 STOCK CMDLINE POLICY') < content.index('# END R4 STOCK CMDLINE POLICY') < content.index('\n    flash_boot\n'),"R4 cmdline policy must precede boot write")
+    require('b63d37ebc77b0e25c9b670966fa59fbbf8f582ced89c43da1338cbec9f27b40d' in content,"Audited failed R3 baseline missing")
     return expected
 def image_config(path):
     b=path.read_bytes()
@@ -39,7 +41,7 @@ def image_config(path):
                 "KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS","KSU_SUSFS_OPEN_REDIRECT",
                 "KSU_SUSFS_SUS_KSTAT_REDIRECT","KSU_SUSFS_UNICODE_FILTER",
                 "KSU_SUSFS_HIDDEN_NAME","ZEROMOUNT","KDP","KDP_CRED","KDP_NS",
-                "RKP","ARM64_PTR_AUTH","ARM64_PTR_AUTH_KERNEL","SECURITY_SELINUX","MODVERSIONS"):
+                "RKP","KASAN","KASAN_HW_TAGS","ARM64_PTR_AUTH","ARM64_PTR_AUTH_KERNEL","SECURITY_SELINUX","MODVERSIONS"):
         require("CONFIG_"+opt+"=y" in cfg.splitlines(),"Final Image config lacks "+opt)
     require(RELEASE.encode() in b,"Exact kernel release not embedded")
     return cfg
