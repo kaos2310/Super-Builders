@@ -21,9 +21,10 @@ def template_check(template,manifest,script):
     content=script.read_text()
     for x in ('do.devicecheck=1','device.name1=e3q','device.name2=e3qxeea',
               '[ "$s928b_pda" = "S928BXXS6EZL1" ]','[ "$s928b_csc" = "EUX" ]',
-              "SM-S928B|SM-S928B/DS)",'block=boot','do.modules=0','do.systemless=0'):
+              "SM-S928B|SM-S928B/DS)",'[ "$s928b_bl" = "S928BXXS6EZL1" ]',
+              'orangefox.system.incremental','orangefox.system.fingerprint','ro.boot.sales_code','ro.boot.bootloader','block=boot','do.modules=0','do.systemless=0'):
         require(x in content,"Installer safety invariant missing: "+x)
-    require(content.index('[ "$s928b_csc" = "EUX" ]') < content.index("\nsplit_boot\n"),"Flash guard ordering")
+    require(content.index('# BEGIN R10 TARGET GUARD') < content.index('[ "$s928b_csc" = "EUX" ]') < content.index('[ "$s928b_bl" = "S928BXXS6EZL1" ]') < content.index('# END R10 TARGET GUARD') < content.index("\nsplit_boot\n"),"Flash guard ordering")
     require("S928BXXU6EZJB" not in content and "/data/adb/" not in content,"Wrong firmware or persistent module mutation")
     require('patch_cmdline "kpti=" "kpti=0"' not in content,"KPTI disable forbidden")
     return expected
@@ -111,7 +112,8 @@ def main():
              "kpm_engine_pin":ENGINE,"kpm_pac_source_patch_sha256":k["engine"]["pac_preservation_source_patch_sha256"],"anykernel3_pin":PIN,"image_sha256":patched_hash,
              "stock_abi_passed":True,"r9_regression_passed":True,"kpm_static_review_passed":True,
              "runtime_symbol_switch_supported":False,"device_boot_tested":False,
-             "installer_boot_only":True,"module_settings_changed_by_installer":False}
+             "installer_boot_only":True,"module_settings_changed_by_installer":False,
+             "required_bootloader":FIRMWARE,"orangefox_rom_identity_fallback":True,"mixed_bootloader_compatibility_verified":False}
     (stage/"FIRMWARE-TARGET.json").write_text(json.dumps(receipt,indent=2)+"\n")
     with zipfile.ZipFile(a.output,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
         for path in sorted(stage.rglob("*")):

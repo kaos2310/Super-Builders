@@ -61,7 +61,8 @@ def main():
       'zeroMount_safety_source_checks_passed':True,'zeroMount_legacy_compat_validated':False,'filesystem_cookie_collision_free_proven':False,
       'external_modules_included':False,'legacy_lkm_included':False,'runtime_symbol_switch_supported':False,'device_boot_tested':False,
       'scope':'explicitly authorized kernel-only test ZIP, not the complete release','test_build':True,'full_release_ready':False,
-      'installer_boot_only':True,'module_settings_changed_by_installer':False
+      'installer_boot_only':True,'module_settings_changed_by_installer':False,
+      'required_bootloader':'S928BXXS6EZL1','orangefox_rom_identity_fallback':True,'mixed_bootloader_compatibility_verified':False
     }
     (stage/'FIRMWARE-TARGET.json').write_text(json.dumps(receipt,indent=2)+'\n')
     (stage/'TEST-SCOPE.txt').write_text(
@@ -73,6 +74,7 @@ def main():
        'Existing module settings are not altered by the installer. Existing incompatible modules can still cause boot problems.\n'
        'The runtime SUSFS symbol switch is unsupported. Not an all-functions final release.\n'
        'Keep a verified original boot backup and a recovery path before testing. The installer refuses mismatched or unavailable device identification.\n'
+       'OrangeFox ROM metadata fallback requires matching incremental and fingerprint; the bootloader must be S928BXXS6EZL1. Mixed BYH4/EZL1 is not verified or allowed.\n'
     )
     paths={x.relative_to(stage).as_posix() for x in stage.rglob('*') if x.is_file()}
     require(not any(x.endswith(('.ko','.ko.gz','.ko.xz','.ko.zst','.zip')) or x.startswith('modules/') for x in paths),'Unexpected bundled external module')

@@ -48,20 +48,77 @@ esac
 ui_print " " "  -> Wild Kernels Supported: $ksu_supported"
 $ksu_supported || abort "  -> Non-GKI device, abort."
 
-# Fail closed on absent or mismatched target properties. Verify before
-# split_boot or any persistent settings are modified. A recovery that
-# cannot read the installed firmware's properties must not flash this ZIP.
-s928b_pda=$(getprop ro.build.PDA 2>/dev/null || true)
-s928b_csc=$(getprop ro.csc.sales_code 2>/dev/null || true)
-s928b_model=$(getprop ro.product.vendor.model 2>/dev/null || true)
-[ -n "$s928b_model" ] || s928b_model=$(getprop ro.product.model 2>/dev/null || true)
+# BEGIN R10 TARGET GUARD
+# Strict target checks before split_boot or partition writes. OrangeFox
+# exposes the installed ROM identity in distinct properties. Never infer
+# firmware from the filename, recovery kernel version, or bootloader alone.
+r10_prop() { getprop "$1" 2>/dev/null || true; }
+s928b_model=$(r10_prop ro.product.model)
+s928b_vendor_model=$(r10_prop ro.product.vendor.model)
+[ -n "$s928b_model" ] || s928b_model="$s928b_vendor_model"
 case "$s928b_model" in
     SM-S928B|SM-S928B/DS) ;;
     *) abort "  -> Requires SM-S928B; found ${s928b_model:-unknown}" ;;
 esac
+if [ -n "$s928b_vendor_model" ]; then
+    case "$s928b_vendor_model" in
+        SM-S928B|SM-S928B/DS) ;;
+        *) abort "  -> Conflicting vendor model: $s928b_vendor_model" ;;
+    esac
+fi
+case "$(r10_prop ro.product.device)" in
+    e3q|e3qxeea) ;;
+    *) abort "  -> Requires e3q/e3qxeea device." ;;
+esac
+
+s928b_pda=$(r10_prop ro.build.PDA)
+fox_incremental=$(r10_prop orangefox.system.incremental)
+fox_fingerprint=$(r10_prop orangefox.system.fingerprint)
+if [ -z "$s928b_pda" ]; then
+    # The observed OrangeFox recovery has no PDA property. Require
+    # concordant installed-ROM incremental and fingerprint evidence.
+    [ "$fox_incremental" = "S928BXXS6EZL1" ] ||
+        abort "  -> Missing PDA and matching OrangeFox ROM incremental."
+    [ "$(r10_prop ro.build.version.incremental)" = "$fox_incremental" ] ||
+        abort "  -> OrangeFox and Android incremental disagree."
+    case "$fox_fingerprint" in
+        samsung/e3q*/e3q:*/S928BXXS6EZL1:user/release-keys) ;;
+        *) abort "  -> OrangeFox ROM fingerprint does not match EZL1." ;;
+    esac
+    [ "$(r10_prop ro.build.fingerprint)" = "$fox_fingerprint" ] ||
+        abort "  -> OrangeFox and Android fingerprints disagree."
+    s928b_pda="$fox_incremental"
+    ui_print "  -> Firmware identity confirmed using OrangeFox ROM metadata."
+fi
 [ "$s928b_pda" = "S928BXXS6EZL1" ] || abort "  -> Requires firmware S928BXXS6EZL1; found ${s928b_pda:-unknown}"
+if [ -n "$fox_incremental" ] || [ -n "$fox_fingerprint" ]; then
+    [ "$fox_incremental" = "$s928b_pda" ] ||
+        abort "  -> Conflicting OrangeFox ROM incremental."
+    case "$fox_fingerprint" in
+        samsung/e3q*/e3q:*/S928BXXS6EZL1:user/release-keys) ;;
+        *) abort "  -> Conflicting OrangeFox ROM fingerprint." ;;
+    esac
+fi
+
+s928b_csc=$(r10_prop ro.csc.sales_code)
+boot_csc=$(r10_prop ro.boot.sales_code)
+[ -n "$s928b_csc" ] || s928b_csc="$boot_csc"
 [ "$s928b_csc" = "EUX" ] || abort "  -> Requires EUX CSC; found ${s928b_csc:-unknown}"
-ui_print "  -> Firmware target SM-S928B S928BXXS6EZL1 (EUX)"
+[ -z "$boot_csc" ] || [ "$boot_csc" = "$s928b_csc" ] ||
+    abort "  -> Conflicting boot CSC: $boot_csc"
+
+# The original EZL1 firmware archive identifies BL_S928BXXS6EZL1.
+# Mixed BYH4/EZL1 bootloader/ROM compatibility is not verified.
+# Refuse the mixed configuration rather than dropping the guard.
+s928b_bl=$(r10_prop ro.boot.bootloader)
+legacy_bl=$(r10_prop ro.bootloader)
+[ -n "$s928b_bl" ] || s928b_bl="$legacy_bl"
+[ "$s928b_bl" = "S928BXXS6EZL1" ] ||
+    abort "  -> Unverified bootloader: ${s928b_bl:-unknown}; requires S928BXXS6EZL1. No boot image written."
+[ -z "$legacy_bl" ] || [ "$legacy_bl" = "$s928b_bl" ] ||
+    abort "  -> Conflicting bootloader identities. No boot image written."
+ui_print "  -> Firmware target SM-S928B S928BXXS6EZL1 (EUX), matching bootloader."
+# END R10 TARGET GUARD
 
 # boot install
 split_boot
