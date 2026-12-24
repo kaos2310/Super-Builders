@@ -1,0 +1,54 @@
+name: R6D3 clean source and platform checks
+run-name: SM-S928B EZL1 BYH4 R6D3 / Nova 35204 and R6D2 input checks
+on:
+  push:
+    branches: [codex/s928b-ezl1-r6d3]
+    paths: ['.github/workflows/ezl1-r6d3-inputs.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: ae2047a2fa27de48a69f09e1518ae3ebf60213fa
+          persist-credentials: false
+      - name: Check pinned source tree and R6D2 build inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:profile/nova)" = 79e7581a8759408ad6570aec42aa92c4ed08ad34
+          test ! -e profile/nova/kernel/feature/selinux_hide.c
+          for id in 17725795626 17724702905; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$id.zip"
+          done
+          cd "$RUNNER_TEMP"
+          echo "ab8280e5ca5269cf83d638739f82d56b47b63865436575af5d9a5aac30088802  17725795626.zip" | sha256sum -c
+          echo "6c5bd7815ab16ecde600fdd9b221daef1317f7a6486c752f5a24ca89c7bf79fb  17724702905.zip" | sha256sum -c
+          unzip -p 17725795626.zip arch/arm64/boot/Image > Image
+          unzip -p 17724702905.zip linked.config > linked.config
+          echo "bdcc62806196736d71dbdae835019ce7910ca114e5515bc6caf7779970d22bdf  Image" | sha256sum -c
+          echo "5807e78651e53ddc6dec0fea352e5a5ccce50ffe48c24f7a0dbf347cb500af28  linked.config" | sha256sum -c
+          unzip -p 17724702905.zip EZL1-STOCK-ABI.json | jq -e '.stock_abi_passed and (.stock_unique_imports == 5471)'
+          grep -E '^CONFIG_(KDP|KDP_CRED|KDP_NS|RKP|SECURITY_SELINUX|CFI_CLANG|ARM64_PTR_AUTH_KERNEL|STRICT_KERNEL_RWX|STRICT_MODULE_RWX)=' linked.config
+      - name: Check the published Nova interface for source compatibility without executing it
+        env:
+          PIN: 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/source"
+          git init -q "$d"
+          git -C "$d" fetch --no-tags --depth=1 https://git.nya.shirkneko.top:20003/shirkneko/SukiSU "$PIN"
+          test "$(git -C "$d" rev-parse FETCH_HEAD)" = "$PIN"
+          git -C "$d" rev-parse FETCH_HEAD:kernel/extension/kpm
+          git -C "$d" ls-tree -r FETCH_HEAD kernel/extension/kpm
+          for f in kernel/extension/kpm.c kernel/extension/kpm.h; do
+            git -C "$d" show "FETCH_HEAD:$f" | sha256sum
+            sha256sum "profile/nova/$f"
+          done
+          git -C "$d" grep -hE '^[[:space:]]*#(include|if|ifdef|ifndef)' FETCH_HEAD -- kernel/extension/kpm | LC_ALL=C sort -u | head -120
+          echo 'Source input check only. No kernel or installer is published by this job.' >> "$GITHUB_STEP_SUMMARY"
