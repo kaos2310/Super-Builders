@@ -1,0 +1,62 @@
+name: EZL1 R6D3 boot-only AnyKernel3 test
+run-name: SM-S928B EZL1 EUX BYH4 R6D3 / OrangeFox boot test / Nova 35204 and KPM interface only
+on:
+  push:
+    branches:
+      - codex/s928b-ezl1-r6d3
+    paths:
+      - '.github/workflows/ezl1-r10-r6d3-boot-test.yml'
+      - 'features/r10/release/package-r6d3.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+          sparse-checkout: features/r10/release
+      - name: Fetch pinned R6D3 image and ABI evidence plus verified R6D2, R6D, and R6C installer inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/r6d3-boot"
+          cd "$RUNNER_TEMP/r6d3-boot"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17771625651/zip" > linked.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17725795626/zip" > baseline.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17717599757/zip" > prior.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17771491075/zip" > report.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17702032825/zip" > template.zip
+          sha256sum *.zip
+      - name: Install CPU emulation for the ARM64 packaging tests
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends qemu-user busybox-static
+          qemu-aarch64 --version
+      - name: Verify the build and exercise installer checks before packaging
+        id: verify
+        run: python3 -I -u features/r10/release/package-r6d3.py
+      - name: Verify the inner archive, release notes and boot-only scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/r6d3-boot/output"
+          sha256sum --check *.sha256
+          unzip -tq *.zip
+          unzip -p *.zip R6D3-TEST.json | jq -e '(.nova_build == 35204) and .stock_abi_passed and (.partition=="boot") and (.selinux_hide==false) and (.device_boot_tested==false) and (.bootloader_update_included==false) and (.tests|length == 45)'
+          unzip -p *.zip R6D3-TEST.json | jq '{revision, model, target, csc, bootloader, kernel_sha256, config_sha256, stock_abi_passed, kpm_interface, external_kpm_engine_included, tests: (.tests|length)}'
+      - name: Collect boot-only test ZIP with SHA-256
+        if: success() && steps.verify.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: R10-R6D3-AnyKernel3-EZL1-EUX-BYH4-Nova35204-KPM-Interface-TEST
+          path: ${{ runner.temp }}/r6d3-boot/output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
