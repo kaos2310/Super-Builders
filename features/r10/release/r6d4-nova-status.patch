@@ -1,0 +1,56 @@
+--- a/kernel/extension/kpm.c
++++ b/kernel/extension/kpm.c
+@@ -45,6 +45,7 @@
+  */
+ #include <linux/errno.h>
+ #include <linux/kernel.h>
++#include <linux/moduleparam.h>
+ #include <linux/uaccess.h>
+ 
+ #include "extension.h"
+@@ -55,6 +56,37 @@
+ 
+ #include "klog.h" // IWYU pragma: keep
+ 
++/* Observe the normal Nova GET only. Reading this parameter does not probe
++ * the host, load modules, or alter the feature state returned to userspace.
++ * A negative result does not distinguish an absent host from an ABI mismatch.
++ */
++static int r6d4_last_probe = -1;
++
++static int r6d4_probe_read(char *buf, const struct kernel_param *kp)
++{
++    int state = READ_ONCE(r6d4_last_probe);
++
++    (void)kp;
++    return scnprintf(buf, 128, "build=R6D4 interface=%s last_get=%s\n",
++                     IS_ENABLED(CONFIG_KPM) ? "built-in" : "off",
++                     state < 0 ? "not-queried" :
++                     (state ? "abi-confirmed" : "abi-unconfirmed"));
++}
++
++static int r6d4_probe_reject(const char *arg, const struct kernel_param *kp)
++{
++    (void)arg;
++    (void)kp;
++    return -EPERM;
++}
++
++static const struct kernel_param_ops r6d4_probe_ops = {
++    .set = r6d4_probe_reject,
++    .get = r6d4_probe_read,
++};
++/* Read-only in sysfs. Reject any boot-time override. */
++module_param_cb(nova_kpm_status, &r6d4_probe_ops, NULL, 0444);
++
+ int ksu_extension_kpm_get(u32 id, u64 *value)
+ {
+ #ifdef CONFIG_KPM
+@@ -62,6 +94,7 @@
+ #else
+     *value = 0;
+ #endif
++    WRITE_ONCE(r6d4_last_probe, !!*value);
+     return 0;
+ }
+ 
