@@ -16,7 +16,7 @@ from brene77.package import upgrade as upgrade_brene77
 
 
 # Exact reviewed input identities; refreshed source pins require a new review.
-REVIEWED_SUSFS_PIN='6d4da32f5c429585e237b7bcbaca3086681488af'
+REVIEWED_SUSFS_PIN='90bb1e355dce7658cdf45f5a4b3ee063458bba06'
 REVIEWED_GUARD_HOOKS={'bin/zm-bootguard': '8d8a263beacf733facf2113ebc90d80d0a3d3b419cf2c5e5087b0056a6ee0224',
  'bin/zm-droidspaces-vfs': 'b10187e796137f2dcbc9c96289eac487d5c1341276a638a086e49271331ec169',
  'bin/zm-open-redirect': 'dc70359e8574e44ab86fedb75482025ac713479aedebcb08e0a2bfd693d68d54',
@@ -238,10 +238,10 @@ def main():
         if not {'anykernel.sh','STRICT-KMI.txt'}<=names or 'Image' not in names:
             raise RuntimeError('Strict AnyKernel3 payload missing')
         strict=z.read('STRICT-KMI.txt').decode()
-        if 'S928BXXU6EZJB' not in strict or 'strict' not in strict.lower():
+        if 'S928BXXS6EZL1' not in strict or 'strict' not in strict.lower():
             raise RuntimeError('Strict firmware evidence missing')
-        if 'Requires firmware S928BXXU6EZJB' not in z.read('anykernel.sh').decode():
-            raise RuntimeError('Flash installer does not accept the audited EZJB firmware')
+        if 'Requires firmware S928BXXS6EZL1' not in z.read('anykernel.sh').decode():
+            raise RuntimeError('Flash installer does not accept the audited EZL1 firmware')
         hidden=json.loads(z.read('SUSFS-HIDDEN-NAME-READDIR.json'))
         firmware=json.loads(z.read('FIRMWARE-TARGET.json'))
         if firmware['firmware']!=plan['firmware'] or firmware['profile']!=plan['profile'] or firmware['image_sha256']!=hashlib.sha256(z.read('Image')).hexdigest():
@@ -291,7 +291,7 @@ def main():
     (root/'build-plan.json').write_text(json.dumps(plan,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     notes=root/'RELEASE-NOTES.md'
     notes.write_text(f"SukiSU Nova {plan['sukisu_code']} + SuSFS {plan['susfs_version']}\n\n"
-        f"S928BXXU6EZJB / EUX / Linux 6.1.162.\n\n"
+        f"S928BXXS6EZL1 / EUX / Linux 6.1.162.\n\n"
         f"SukiSU commit: {plan['sukisu_commit']}\n\nSuSFS commit: {plan['susfs_commit']}\n\n"
         + (f"Requested source: official PR merge preview, {plan['sukisu_pull_request']}. This is a preview, not the main-branch version.\n\n" if plan.get('sukisu_source_kind') == 'official-pull-request-merge-preview' else '') +
         f"Kernel, ARM64 userspace and ZeroMount compatibility jobs passed. Samsung Strict KMI and DLKM CRC gates passed.\n\n"
@@ -307,7 +307,7 @@ def main():
     # gh obtains the Actions token from GH_TOKEN, never from a command argument.
     subprocess.run(['gh','release','create',plan['release_tag'],'--repo',plan['repository'],
                     '--target',os.environ['GITHUB_SHA'],'--prerelease','--title',
-                    f"S928B EZJB · SukiSU Nova {plan['sukisu_code']} · SuSFS {plan['susfs_version']}",
+                    f"S928B EZL1 · SukiSU Nova {plan['sukisu_code']} · SuSFS {plan['susfs_version']}",
                     '--notes-file',str(notes),*[str(p) for p in root.iterdir() if p.is_file()]],check=True)
 
 

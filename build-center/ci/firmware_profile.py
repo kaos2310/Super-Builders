@@ -1,4 +1,4 @@
-"""Install measured EZJB target data without changing the audited CRC baseline."""
+"""Install measured EZL1 target data without changing the audited CRC baseline."""
 from pathlib import Path
 import argparse
 import hashlib
@@ -6,8 +6,8 @@ import json
 import re
 import shlex
 
-DATA = Path(__file__).resolve().parent / 'firmware/ezjb'
-PROFILE = 'S928BXXU6EZJB-EUX-android14-6.1.162'
+DATA = Path(__file__).resolve().parent / 'firmware/ezl1'
+PROFILE = 'S928BXXS6EZL1-EUX-android14-6.1.162'
 MARKER = '.build-center-firmware.json'
 
 
@@ -45,11 +45,11 @@ def load():
             raise ValueError('Firmware evidence changed: ' + name)
     strict = crcs((DATA / 'strict-baseline.tsv').read_text())
     stock = crcs((DATA / 'stock-import-crcs.tsv').read_text())
-    if len(strict) != 2485 or len(stock) != 5470 or any(stock.get(symbol) != value for symbol, value in strict.items()):
+    if len(strict) != 2485 or len(stock) != profile['stock_symbols'] or any(stock.get(symbol) != value for symbol, value in strict.items()):
         raise ValueError('Supplied stock modules do not verify the strict Samsung baseline')
     values = {line.split('=', 1)[0]: shlex.split(line.split('=', 1)[1])[0]
               for line in (DATA / 'target.env').read_text().splitlines() if line and not line.startswith('#')}
-    if values['SAMSUNG_TARGET_FIRMWARE'] != 'S928BXXU6EZJB' or values['SAMSUNG_TARGET_CSC'] != 'EUX':
+    if values['SAMSUNG_TARGET_FIRMWARE'] != 'S928BXXS6EZL1' or values['SAMSUNG_TARGET_CSC'] != 'EUX':
         raise ValueError('Wrong firmware identity')
     if values['SAMSUNG_TARGET_KERNEL_RELEASE'] != profile['kernel_release']:
         raise ValueError('Stock kernel release mismatch')
@@ -75,6 +75,9 @@ def prepare_device_profile(path, values):
     for key, archive in evidence['archives'].items():
         original = target['firmware_archives'][key]
         original.update({field: archive[field] for field in ('name', 'tar_md5', 'sha256', 'md5_verified')})
+        if key == 'keep_oem_unlock_bl':
+            # No such file exists for EZL1; never keep the values of another firmware.
+            original.update({field: archive[field] for field in ('vbmeta_img_sha256', 'vbmeta_flags', 'compatibility')})
     target['stock_images'] = evidence['stock_images']
     version = values['SAMSUNG_TARGET_KERNEL_VERSION_STRING']
     target['stock_kernel'].update(
@@ -89,7 +92,7 @@ def prepare_device_profile(path, values):
 def prepare(root, plan):
     profile, values = load()
     if plan['profile'] != PROFILE:
-        raise ValueError('Only the independently measured EZJB target is accepted')
+        raise ValueError('Only the independently measured EZL1 target is accepted')
     root = Path(root)
     marker = root / MARKER
     if marker.exists():
@@ -122,15 +125,15 @@ def prepare(root, plan):
                 raise ValueError('Firmware helper rename collision: ' + str(target))
             path.rename(target)
     outputs = {
-        'samsung-s928bxxu6ezjb-target.env': 'target.env',
-        's928b-ezjb-firmware-evidence.json': 'evidence.json',
-        'e3q-ezjb-gunyah-qcom-stock-modversions.tsv': 'gunyah-modversions.tsv',
+        'samsung-s928bxxs6ezl1-target.env': 'target.env',
+        's928b-ezl1-firmware-evidence.json': 'evidence.json',
+        'e3q-ezl1-gunyah-qcom-stock-modversions.tsv': 'gunyah-modversions.tsv',
     }
     for target, source in outputs.items():
         (android / target).write_bytes((DATA / source).read_bytes())
     receipt = {'profile': PROFILE, 'firmware': values['SAMSUNG_TARGET_FIRMWARE'], 'csc': 'EUX',
                'kernel_release': profile['kernel_release'], 'strict_baseline_sha256': profile['strict_baseline_sha256'],
-               'strict_symbols_revalidated': 2485, 'stock_import_crcs_revalidated': 5470,
+               'strict_symbols_revalidated': 2485, 'stock_import_crcs_revalidated': profile['stock_symbols'],
                'output_sha256': {name: sha((android / name).read_bytes()) for name in outputs},
                'device_profile_sha256': sha(device_profile.read_bytes()),
                'device_boot_tested': False, 'stock_archive_md5_verified': True}
@@ -161,7 +164,7 @@ def attest(root, image):
         raise ValueError('Packaged kernel is not an uncompressed ARM64 Image')
     banner = b'Linux version ' + receipt['kernel_release'].encode() + b' '
     if banner not in blob:
-        raise ValueError('Packaged Image does not identify the verified EZJB target')
+        raise ValueError('Packaged Image does not identify the verified EZL1 target')
     return dict(receipt, image_sha256=sha(blob), image_bytes=len(blob), device_boot_tested=False)
 
 

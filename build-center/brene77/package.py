@@ -54,7 +54,7 @@ def upgrade(baseline, upstream_path, output, plan, kernel_target):
     modes["bin/zm-brene77"] = modes["bin/zm-brene76"]
     modes = {name: modes.get(name, 0o100644) for name in members}
 
-    name = f"ZeroMount-Guard6.13-BRENE77-SUSFS2.4.0-SukiSUNova{nova}-EZJB-3D-arm64.zip"
+    name = f"ZeroMount-Guard6.13-BRENE77-SUSFS2.4.0-SukiSUNova{nova}-EZL1-3D-arm64.zip"
     target = Path(output) / name
     with ZipFile(target, "x", compression=ZIP_DEFLATED, compresslevel=9) as archive:
         for path, data in sorted(members.items()):

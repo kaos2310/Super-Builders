@@ -1,5 +1,5 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index 9bd93680..8e6d5e06 100644
+index 3d4c63547c6d61c5c7068fac31f4310fe94cdd6b..3ee721a5ab684937b77910a135fe7e96111db374 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
 @@ -6,21 +6,7 @@ kernelsu-objs += feature/mount_hide.o
@@ -24,7 +24,7 @@ index 9bd93680..8e6d5e06 100644
  
  kernelsu-objs += infra/file_wrapper.o
  kernelsu-objs += infra/event_queue.o
-@@ -83,9 +69,6 @@ endif
+@@ -84,9 +70,6 @@ endif
  ifeq ($(CONFIG_KSU_DEBUG),y)
  ccflags-y += -DCONFIG_KSU_DEBUG=1
  endif
@@ -34,7 +34,7 @@ index 9bd93680..8e6d5e06 100644
  endif
  
  ifeq ($(CONFIG_KPM),y)
-@@ -128,48 +111,11 @@ endif
+@@ -129,48 +112,11 @@ endif
  
  ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include
  
@@ -88,7 +88,7 @@ index 9bd93680..8e6d5e06 100644
  
  obj-$(CONFIG_KSU) += kernelsu.o
 diff --git a/kernel/Kconfig b/kernel/Kconfig
-index e84cffc8..84f4eb2e 100644
+index 61253b8a12ee819dce61a02b0ca13d0f9c0040a7..d186d8ede1b1c84df6a6dff645cc9a93a40adf68 100644
 --- a/kernel/Kconfig
 +++ b/kernel/Kconfig
 @@ -2,7 +2,6 @@ menu "KernelSU"
@@ -214,7 +214,7 @@ index e84cffc8..84f4eb2e 100644
  
  endmenu
 diff --git a/kernel/Makefile b/kernel/Makefile
-index 05888d7b..208e7f0e 100644
+index 05888d7bf2178b82cc1ccbf27d8d1992e99bb6e0..208e7f0ed027f73728bc9282449f00e97ddcaea4 100644
 --- a/kernel/Makefile
 +++ b/kernel/Makefile
 @@ -36,4 +36,14 @@ format:
@@ -234,7 +234,7 @@ index 05888d7b..208e7f0e 100644
  # Keep a new line here!! Because someone may append config
 diff --git a/kernel/compat/kernel_compat.h b/kernel/compat/kernel_compat.h
 new file mode 100644
-index 00000000..4c390240
+index 0000000000000000000000000000000000000000..4c390240e2897f041b21a95c18e6dfaa4eb4c506
 --- /dev/null
 +++ b/kernel/compat/kernel_compat.h
 @@ -0,0 +1,8 @@
@@ -247,27 +247,122 @@ index 00000000..4c390240
 +#define ksu_get_uid_t(x) ((x).val)
 +#endif
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..b902c739 100644
+index 5941f2dcadf102e662d6925a99233784f1a5d27a..b144c45464a6e4911254a0c095552c95539f8b9f 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
-@@ -13,7 +13,6 @@
- #include "klog.h" // IWYU pragma: keep
- #include "manager/manager_observer.h"
- #include "manager/throne_tracker.h"
--#include "hook/syscall_event_bridge.h"
- #include "hook/syscall_hook_manager.h"
- #include "hook/lsm_hook.h"
- #include "runtime/ksud.h"
-@@ -192,7 +191,6 @@
-         ksu_load_allow_list();
-         ksu_dynamic_manager_load();
+@@ -6,6 +6,9 @@
+ #include <linux/sched.h>
+ #include <linux/workqueue.h>
+ #include <linux/moduleparam.h>
++#include <linux/susfs.h>
++#include "hook/setuid_hook.h"
++#include "feature/sucompat.h"
  
+ #include "policy/allowlist.h"
+ #include "policy/app_profile.h"
+@@ -157,12 +160,9 @@ int __init kernelsu_init(void)
+         return ret;
+     }
+ 
+-    if (spoof_release || spoof_version) {
++    if (spoof_release || spoof_version)
+         ksu_spoof_version(spoof_release, spoof_version);
+-    }
+-
+-    ksu_syscall_hook_init();
+-
++    susfs_init();
+     ksu_feature_init();
+     ksu_sulog_init();
+     ksu_adb_root_init();
+@@ -172,78 +172,21 @@ int __init kernelsu_init(void)
+     ksu_shell_su_adb_only_init();
+ 
+     ksu_supercalls_init();
+-    ksu_app_profile_init();
+     ksu_extension_init();
+     ksu_extension_register_all();
+-
+-    if (ksu_late_loaded) {
+-        pr_info("late load mode, skipping kprobe hooks\n");
+-
+-        apply_kernelsu_rules();
+-        cache_sid();
+-        setup_ksu_cred();
+-
+-        // Grant current process (ksud late-load) root
+-        // with KSU SELinux domain before enforcing SELinux, so it
+-        // can continue to access /data/app etc. after enforcement.
+-        escape_to_root_for_init();
+-
+-        ksu_allowlist_init();
+-        ksu_load_allow_list();
+-        ksu_dynamic_manager_load();
+-
 -        ksu_stop_ksud_execve_hook();
-         ksu_syscall_hook_manager_init();
+-        ksu_syscall_hook_manager_init();
+-
+-        ksu_throne_tracker_init();
+-        ksu_observer_init();
+-        ksu_file_wrapper_init();
+-
+-        ksu_boot_completed = true;
+-        track_throne(false);
+-
+-        ksu_avc_spoof_late_init();
+-        ksu_feature_apply_forced();
+-        ksu_extension_apply_forced();
+-
+-        if (!getenforce()) {
+-            pr_info("Permissive SELinux, enforcing\n");
+-            setenforce(true);
+-        }
+-
+-    } else {
+-        ksu_syscall_hook_manager_init();
+-
+-        ksu_allowlist_init();
+-
+-        ksu_throne_tracker_init();
+-
+-        ksu_ksud_init();
+-
+-        ksu_preinit_init();
+-
+-        ksu_file_wrapper_init();
+-    }
+-
+-#ifdef MODULE
+-#ifndef CONFIG_KSU_DEBUG
+-    kobject_del(&THIS_MODULE->mkobj.kobj);
+-#endif
+-#endif
++    ksu_sucompat_init();
++    ksu_setuid_hook_init();
++    ksu_allowlist_init();
++    ksu_throne_tracker_init();
++    ksu_ksud_init();
++    ksu_file_wrapper_init();
+     return 0;
+ }
  
-         ksu_throne_tracker_init();
+ void __exit kernelsu_exit(void)
+ {
+-    // Phase 1: Stop all hooks first to prevent new callbacks
+-    ksu_syscall_hook_manager_exit();
+-
+     ksu_supercalls_exit();
+-
+-    if (!ksu_late_loaded) {
+-        ksu_ksud_exit();
+-        ksu_preinit_exit();
+-    }
++    ksu_ksud_exit();
+ 
+     // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
+     synchronize_rcu();
 diff --git a/kernel/feature/adb_root.c b/kernel/feature/adb_root.c
-index 5945bd16..3535ab20 100644
+index 5945bd168d9a5b8e0a8641336d0cc46e1bed0c46..3535ab20ef2e2648ff527980439fbd8b902f0001 100644
 --- a/kernel/feature/adb_root.c
 +++ b/kernel/feature/adb_root.c
 @@ -9,9 +9,12 @@
@@ -418,7 +513,7 @@ index 5945bd16..3535ab20 100644
      return 0;
  }
 diff --git a/kernel/feature/adb_root.h b/kernel/feature/adb_root.h
-index 154a466d..ac113ea5 100644
+index 154a466ded41248d53cbcd73b756f4e1b9b39823..ac113ea5fdd331a6bbf3162b966e3ef5dcf68c1c 100644
 --- a/kernel/feature/adb_root.h
 +++ b/kernel/feature/adb_root.h
 @@ -2,8 +2,7 @@
@@ -432,7 +527,7 @@ index 154a466d..ac113ea5 100644
  void ksu_adb_root_init(void);
  
 diff --git a/kernel/feature/kernel_umount.c b/kernel/feature/kernel_umount.c
-index 7e337abf..8b6e0b3c 100644
+index 7e337abff786f727772106fb4d0fbc2191a611cf..8b6e0b3cb6d7cd1c8f85d746774178d9e28702ca 100644
 --- a/kernel/feature/kernel_umount.c
 +++ b/kernel/feature/kernel_umount.c
 @@ -83,30 +83,6 @@ int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
@@ -467,7 +562,7 @@ index 7e337abf..8b6e0b3c 100644
      pr_info("handle umount for uid: %d, pid: %d\n", new_uid, current->pid);
  
 diff --git a/kernel/feature/mount_hide.c b/kernel/feature/mount_hide.c
-index 45f0fbcb..f3fffa4b 100644
+index 45f0fbcb391fbfa769bf080d8d4b079ad963ea44..f3fffa4bea9fed7a69b91220b00d91d4afbfba4c 100644
 --- a/kernel/feature/mount_hide.c
 +++ b/kernel/feature/mount_hide.c
 @@ -374,6 +374,13 @@ static int __nocfi ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu
@@ -563,7 +658,7 @@ index 45f0fbcb..f3fffa4b 100644
      ops_mountinfo = (struct file_operations *)addrs[4];
      ops_mountstats = (struct file_operations *)addrs[5];
 diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
-index 003f86b6..ab0fc977 100644
+index 003f86b615ffa26f4e50da452d5dcba2cd5ea6f9..ab0fc9775aff44dcd0fc5005dd13b8fb381747f5 100644
 --- a/kernel/feature/sucompat.c
 +++ b/kernel/feature/sucompat.c
 @@ -1,19 +1,30 @@
@@ -1185,7 +1280,7 @@ index 003f86b6..ab0fc977 100644
  
  // sucompat: permitted process can execute 'su' to gain root access.
 diff --git a/kernel/feature/sucompat.h b/kernel/feature/sucompat.h
-index 5e2cfe11..efdc23d1 100644
+index 5e2cfe11ba85b81a1f060365795183e5e8daeba0..efdc23d148c9226cfcb2fdfb34f7c9fd2de34729 100644
 --- a/kernel/feature/sucompat.h
 +++ b/kernel/feature/sucompat.h
 @@ -2,16 +2,89 @@
@@ -1283,7 +1378,7 @@ index 5e2cfe11..efdc23d1 100644
  
  #endif
 diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
-index e2a816aa..d9306a06 100644
+index e7e7cd5bfc45903b55fdfc12583ebd47f78ad0db..d9306a0620926d54337ea50b7ed2da1af17b905e 100644
 --- a/kernel/hook/setuid_hook.c
 +++ b/kernel/hook/setuid_hook.c
 @@ -11,6 +11,8 @@
@@ -1370,7 +1465,6 @@ index e2a816aa..d9306a06 100644
 -    if (unlikely(is_uid_manager(new_uid))) {
 -        spin_lock_irq(&current->sighand->siglock);
 -        ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
--        ksu_set_task_tracepoint_flag(current);
 -        spin_unlock_irq(&current->sighand->siglock);
 +static int handle_zygote_next_setresuid(uid_t new_uid) {
 +    // Check if spawned process is isolated service first, and force to do umount if so
@@ -1381,6 +1475,7 @@ index e2a816aa..d9306a06 100644
 +        goto do_susfs_work;
 +    }
  
+-        ksu_mark_task(current, true);
 +    // - Since ksu maanger app uid is excluded in allow_list_arr, so ksu_uid_should_umount(manager_uid)
 +    //   will always return true, that's why we need to explicitly check if new_uid belongs to
 +    //   ksu manager.
@@ -1408,9 +1503,9 @@ index e2a816aa..d9306a06 100644
 -            ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
 -            spin_unlock_irq(&current->sighand->siglock);
 -        }
--        ksu_set_task_tracepoint_flag(current);
+-        ksu_mark_task(current, true);
 -    } else {
--        ksu_clear_task_tracepoint_flag_if_needed(current);
+-        ksu_unmark_current();
 +        disable_seccomp();
 +        return 0;
 +    }
@@ -1452,7 +1547,7 @@ index e2a816aa..d9306a06 100644
  
  void __init ksu_setuid_hook_init(void)
 diff --git a/kernel/hook/setuid_hook.h b/kernel/hook/setuid_hook.h
-index 3a3dfea8..b8486238 100644
+index 3a3dfea8eb8d65f42c1eb62b9bf428e759a95b36..b84862386de114396368a8373323da10a8bc4a9d 100644
 --- a/kernel/hook/setuid_hook.h
 +++ b/kernel/hook/setuid_hook.h
 @@ -7,7 +7,4 @@
@@ -1464,7 +1559,7 @@ index 3a3dfea8..b8486238 100644
 -
  #endif
 diff --git a/kernel/include/ksu.h b/kernel/include/ksu.h
-index 91ff02f1..06361976 100644
+index 91ff02f1f857ba912d9ff5d7f92d48b17e855237..0636197655698a1f15e276b51275c89456efc8a7 100644
 --- a/kernel/include/ksu.h
 +++ b/kernel/include/ksu.h
 @@ -8,11 +8,7 @@
@@ -1486,7 +1581,7 @@ index 91ff02f1..06361976 100644
 +
 +extern bool ksu_late_loaded;
 diff --git a/kernel/manager/pkg_observer.c b/kernel/manager/pkg_observer.c
-index ad573bde..f957a8a1 100644
+index 4d48e8b6817c0a9978fc50fa671d980cf93e825c..ada89a8c8897933960b17913b474db6db3095b5e 100644
 --- a/kernel/manager/pkg_observer.c
 +++ b/kernel/manager/pkg_observer.c
 @@ -8,6 +8,9 @@
@@ -1515,7 +1610,7 @@ index ad573bde..f957a8a1 100644
  
  // Never scan from the fsnotify handler: fsnotify_mark_srcu and the rename's dir
 diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
-index 01f13a2f..11fdbc5f 100644
+index 20bf5fff676fd3d146ccb5569f2ada8bbcefa91e..11fdbc5fe67c989e1b57ff2668ab1977236c0c75 100644
 --- a/kernel/policy/app_profile.c
 +++ b/kernel/policy/app_profile.c
 @@ -1,6 +1,3 @@
@@ -1604,7 +1699,7 @@ index 01f13a2f..11fdbc5f 100644
      memcpy(&cred->cap_permitted, &profile->capabilities.effective, sizeof(cred->cap_permitted));
      memcpy(&cred->cap_bset, &profile->capabilities.effective, sizeof(cred->cap_bset));
      if (profile->uid != 0) {
-@@ -206,16 +182,13 @@ int escape_with_root_profile(void)
+@@ -206,18 +182,13 @@ int escape_with_root_profile(void)
  
      commit_creds(cred);
  
@@ -1616,14 +1711,16 @@ index 01f13a2f..11fdbc5f 100644
          set_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
      }
  
+-    rcu_read_lock();
 -    for_each_thread (p, t) {
--        ksu_set_task_tracepoint_flag(t);
+-        ksu_mark_task(t, true);
 -    }
+-    rcu_read_unlock();
 -
      setup_mount_ns(profile->namespaces);
      ksu_put_root_profile(profile);
      return 0;
-@@ -227,31 +200,16 @@ out_abort_creds:
+@@ -229,31 +200,16 @@ out_abort_creds:
      return ret;
  }
  
@@ -1659,7 +1756,7 @@ index 01f13a2f..11fdbc5f 100644
 +    return 0;
  }
 diff --git a/kernel/policy/app_profile.h b/kernel/policy/app_profile.h
-index 47760997..93c930f7 100644
+index 47760997142378008249ea9d3003f25f62f4c18b..93c930f78866a7aa87ab22a15fe51f15881ed893 100644
 --- a/kernel/policy/app_profile.h
 +++ b/kernel/policy/app_profile.h
 @@ -2,16 +2,13 @@
@@ -1681,7 +1778,7 @@ index 47760997..93c930f7 100644
  void escape_to_root_for_cmd_su(uid_t target_uid, pid_t target_pid);
  
 diff --git a/kernel/policy/feature.h b/kernel/policy/feature.h
-index e3936078..50d1891c 100644
+index e393607832f9641d5095afc0a2373c07d206afdd..50d1891ce050190d922329209b851fbf00ecd412 100644
 --- a/kernel/policy/feature.h
 +++ b/kernel/policy/feature.h
 @@ -2,7 +2,7 @@
@@ -1694,7 +1791,7 @@ index e3936078..50d1891c 100644
  typedef int (*ksu_feature_get_t)(u64 *value);
  typedef int (*ksu_feature_set_t)(u64 value);
 diff --git a/kernel/runtime/boot_event.c b/kernel/runtime/boot_event.c
-index 2932a182..9e70ef56 100644
+index 2932a182353f312e236c22db93d6f004d450a728..9e70ef5619c6e9c503ed15b2acc2ade46c5dc6b2 100644
 --- a/kernel/runtime/boot_event.c
 +++ b/kernel/runtime/boot_event.c
 @@ -16,6 +16,7 @@
@@ -1718,7 +1815,7 @@ index 2932a182..9e70ef56 100644
      // retry forced features which failed at second stage
      ksu_feature_apply_forced();
 diff --git a/kernel/runtime/ksud.h b/kernel/runtime/ksud.h
-index 09384def..ba238519 100644
+index 09384deff44cfb11c9520bfee3d85125f2864fe4..ba238519d1f17ac2ebc7a0e0e2817f62edb71e91 100644
 --- a/kernel/runtime/ksud.h
 +++ b/kernel/runtime/ksud.h
 @@ -8,8 +8,20 @@
@@ -1746,7 +1843,7 @@ index 09384def..ba238519 100644
 +                             struct user_arg_ptr *envp, int *flags);
  #endif
 diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
-index 90d14912..d13ddece 100644
+index 2c1aae2c8450c79fb2014025a38fc95dc8d6f00f..30ac2b1fbb2a8e46443656268ea083eff0185573 100644
 --- a/kernel/runtime/ksud_integration.c
 +++ b/kernel/runtime/ksud_integration.c
 @@ -1,3 +1,4 @@
@@ -1941,7 +2038,7 @@ index 90d14912..d13ddece 100644
  {
      struct file *file = fget(fd);
      if (!file) {
-@@ -493,11 +479,13 @@ int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *v
+@@ -499,22 +485,23 @@ int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *v
      if (*type == EV_KEY && *code == KEY_VOLUMEDOWN) {
          int val = *value;
          if (val) {
@@ -1958,7 +2055,20 @@ index 90d14912..d13ddece 100644
          }
      }
  
-@@ -512,12 +500,11 @@ bool ksu_is_safe_mode()
+     if (*type == EV_KEY && *code == KEY_VOLUMEUP) {
+         int val = *value;
+         if (val) {
++            if (is_volumeup_enough(volumeup_pressed_count))
++                return 0;
+             // key pressed, count it
+             volumeup_pressed_count += 1;
+-            if (is_volumeup_enough(volumeup_pressed_count)) {
+-                ksu_stop_input_hook_runtime();
+-            }
+         }
+     }
+ 
+@@ -534,12 +521,11 @@ bool ksu_is_safe_mode()
          return true;
      }
  
@@ -1975,7 +2085,7 @@ index 90d14912..d13ddece 100644
  
      pr_info("volumedown_pressed_count: %d\n", volumedown_pressed_count);
      if (is_volumedown_enough(volumedown_pressed_count)) {
-@@ -530,66 +517,13 @@ bool ksu_is_safe_mode()
+@@ -552,66 +538,13 @@ bool ksu_is_safe_mode()
      return false;
  }
  
@@ -2004,7 +2114,8 @@ index 90d14912..d13ddece 100644
 -}
 -
 -void ksu_execve_hook_ksud(const struct pt_regs *regs)
--{
++void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr)
+ {
 -    const char __user *filename_user = (const char __user *)PT_REGS_SYSCALL_PARM1(regs);
 -    const char __user *const __user *argv_user = (const char __user *const __user *)PT_REGS_PARM2(regs);
 -
@@ -2032,8 +2143,7 @@ index 90d14912..d13ddece 100644
 -
 -static long (*orig_sys_fstat)(const struct pt_regs *regs);
 -static long ksu_sys_fstat(const struct pt_regs *regs)
-+void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr)
- {
+-{
 -    unsigned int fd = PT_REGS_SYSCALL_PARM1(regs);
 -    void __user *statbuf = (void __user *)PT_REGS_PARM2(regs);
 +    loff_t orig_size = *kstat_size_ptr;
@@ -2046,7 +2156,7 @@ index 90d14912..d13ddece 100644
      if (file) {
          if (is_init_rc(file)) {
              pr_info("stat init.rc");
-@@ -599,84 +533,20 @@ static long ksu_sys_fstat(const struct pt_regs *regs)
+@@ -621,84 +554,20 @@ static long ksu_sys_fstat(const struct pt_regs *regs)
          fput(file);
      }
  
@@ -2135,10 +2245,10 @@ index 90d14912..d13ddece 100644
          free_module_rc();
      }
 diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
-index 587f9306..17d9e9f9 100644
+index fe4cfd6bb69b4b93965b9e2c36f050a6484ccdb1..df1be94ae7a8720909f3ce2decfd6b5c8a9abb41 100644
 --- a/kernel/selinux/rules.c
 +++ b/kernel/selinux/rules.c
-@@ -165,6 +165,8 @@ void apply_kernelsu_rules()
+@@ -168,6 +168,8 @@ void apply_kernelsu_rules()
      ksu_destroy_sepolicy(old_pol);
  
      reset_avc_cache(pol->latest_granting);
@@ -2148,7 +2258,7 @@ index 587f9306..17d9e9f9 100644
      mutex_unlock(&selinux_state.policy_mutex);
  }
 diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
-index e5dcc4d3..01d07eeb 100644
+index e5dcc4d3c1e2dec98459d7af27deb880be4e346f..01d07eebd9aaf6803cdf7ead1989e292c84fd230 100644
 --- a/kernel/selinux/selinux.c
 +++ b/kernel/selinux/selinux.c
 @@ -234,3 +234,92 @@ void escape_to_root_for_adb_root(void)
@@ -2245,7 +2355,7 @@ index e5dcc4d3..01d07eeb 100644
 +    susfs_set_sid(KERNEL_PRIV_APP_DOMAIN, &susfs_priv_app_sid);
 +}
 diff --git a/kernel/selinux/selinux.h b/kernel/selinux/selinux.h
-index 3aa6a3f7..34aa098e 100644
+index 3aa6a3f70a276f36898ec0bf675fff2656be43e1..34aa098e36c5d078981e40b6e3049e5f6b11ccff 100644
 --- a/kernel/selinux/selinux.h
 +++ b/kernel/selinux/selinux.h
 @@ -68,4 +68,13 @@ static inline int ksu_selinux_superblock_init(void)
@@ -2263,7 +2373,7 @@ index 3aa6a3f7..34aa098e 100644
 +
  #endif
 diff --git a/kernel/sulog/event.c b/kernel/sulog/event.c
-index 51d6fa84..64dd76c6 100644
+index 51d6fa84562133cb8ac9575967840de39d119d0b..64dd76c6e8b14c7558f5e519e89b4750b3df9c4f 100644
 --- a/kernel/sulog/event.c
 +++ b/kernel/sulog/event.c
 @@ -25,18 +25,6 @@
@@ -2444,7 +2554,7 @@ index 51d6fa84..64dd76c6 100644
 +    return ksu_sulog_capture(KSU_SULOG_EVENT_ROOT_EXECVE, name, &argv, gfp);
 +}
 diff --git a/kernel/sulog/event.h b/kernel/sulog/event.h
-index 635ec01c..0de93381 100644
+index 635ec01cf4209053da29b90b55f6f0e5481a0114..0de9338139b09c4872c4a47a22b11632d7c6f75e 100644
 --- a/kernel/sulog/event.h
 +++ b/kernel/sulog/event.h
 @@ -5,6 +5,7 @@
@@ -2475,7 +2585,7 @@ index 635ec01c..0de93381 100644
 +
  #endif
 diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
-index 94554559..58e19c3d 100644
+index 5f582fa3714c1830038962f3683e1efcba1d0a24..59876a5b23cd89290f5d851b243d3637bc90560d 100644
 --- a/kernel/supercall/dispatch.c
 +++ b/kernel/supercall/dispatch.c
 @@ -9,6 +9,8 @@
@@ -2493,9 +2603,9 @@ index 94554559..58e19c3d 100644
  #include "infra/file_wrapper.h"
 -#include "hook/tp_marker.h"
  #include "policy/app_profile.h"
+ #include "policy/uid_policy.h"
  #include "sulog/event.h"
- #include "sulog/fd.h"
-@@ -91,17 +92,11 @@ static int do_get_info_legacy(void __user *arg)
+@@ -92,17 +93,11 @@ static int do_get_info_legacy(void __user *arg)
  
  #ifdef MODULE
      cmd.flags |= KSU_GET_INFO_FLAG_LKM;
@@ -2513,7 +2623,7 @@ index 94554559..58e19c3d 100644
  #if KSU_IS_PR_BUILD
      cmd.flags |= KSU_GET_INFO_FLAG_PR_BUILD;
  #endif
-@@ -134,12 +129,8 @@ static int do_report_event(void __user *arg)
+@@ -135,12 +130,8 @@ static int do_report_event(void __user *arg)
          services_started = false;
          if (!post_fs_data_lock) {
              post_fs_data_lock = true;
@@ -2528,7 +2638,7 @@ index 94554559..58e19c3d 100644
          }
          break;
      }
-@@ -147,12 +138,11 @@ static int do_report_event(void __user *arg)
+@@ -148,12 +139,11 @@ static int do_report_event(void __user *arg)
          static bool boot_complete_lock = false;
          if (!boot_complete_lock) {
              boot_complete_lock = true;
@@ -2546,7 +2656,7 @@ index 94554559..58e19c3d 100644
          }
          break;
      }
-@@ -406,7 +396,6 @@ static int do_set_app_profile(void __user *arg)
+@@ -425,7 +415,6 @@ static int do_set_app_profile(void __user *arg)
      ret = ksu_set_app_profile(&cmd.profile);
      if (!ret) {
          ksu_persistent_allow_list();
@@ -2554,7 +2664,7 @@ index 94554559..58e19c3d 100644
      }
      return ret;
  }
-@@ -489,49 +478,32 @@ static int do_manage_mark(void __user *arg)
+@@ -508,49 +497,32 @@ static int do_manage_mark(void __user *arg)
      }
  
      switch (cmd.operation) {
@@ -2625,7 +2735,7 @@ index 94554559..58e19c3d 100644
      }
      if (copy_to_user(arg, &cmd, sizeof(cmd))) {
          pr_err("manage_mark: copy_to_user failed\n");
-@@ -541,6 +513,201 @@ static int do_manage_mark(void __user *arg)
+@@ -560,6 +532,201 @@ static int do_manage_mark(void __user *arg)
      return 0;
  }
  
@@ -2827,7 +2937,7 @@ index 94554559..58e19c3d 100644
  static int do_nuke_ext4_sysfs(void __user *arg)
  {
      struct ksu_nuke_ext4_sysfs_cmd cmd;
-@@ -750,7 +917,7 @@ static int do_get_full_version(void __user *arg)
+@@ -769,7 +936,7 @@ static int do_get_full_version(void __user *arg)
  static int do_get_hook_type(void __user *arg)
  {
      struct ksu_hook_type_cmd cmd = { 0 };
@@ -2837,7 +2947,7 @@ index 94554559..58e19c3d 100644
      strscpy(cmd.hook_type, type, sizeof(cmd.hook_type));
  
 diff --git a/kernel/supercall/supercall.c b/kernel/supercall/supercall.c
-index f7d2d8c2..852745e9 100644
+index f7d2d8c268d6c9ae10afe50fca2ace8f6ecc19f8..852745e9745e16f21e21e21cb0b8e7cf6a0a2fd3 100644
 --- a/kernel/supercall/supercall.c
 +++ b/kernel/supercall/supercall.c
 @@ -64,21 +64,21 @@ static int ksu_install_fd_with_permissions(unsigned int fd_flags, unsigned long
@@ -2930,7 +3040,7 @@ index f7d2d8c2..852745e9 100644
      ksu_supercall_cleanup_state();
  }
 diff --git a/kernel/supercall/supercall.h b/kernel/supercall/supercall.h
-index 4728b17a..7ec1f95c 100644
+index 4728b17a1a6d97ed3779ebe28cb51823f815abe7..7ec1f95cb3515bd1e73ba7220bd5d481cf4092f2 100644
 --- a/kernel/supercall/supercall.h
 +++ b/kernel/supercall/supercall.h
 @@ -26,4 +26,5 @@ bool ksu_is_su_session_fd(const struct file *filp);

@@ -22,7 +22,7 @@ def plan():
             'sukisu_version_base': 30000, 'sukisu_version_offset': 996,
             'sukisu_version_operator': '+', 'sukisu_tag': nova.TAG,
             'susfs_commit': nova.SUSFS_PIN, 'susfs_release_base': nova.SUSFS_BASE,
-            'susfs_version': 'v2.4.0', 'profile': 'S928BXXU6EZJB-EUX-android14-6.1.162'}
+            'susfs_version': 'v2.4.0', 'profile': 'S928BXXS6EZL1-EUX-android14-6.1.162'}
 
 
 class NovaPortTests(unittest.TestCase):
@@ -36,7 +36,7 @@ class NovaPortTests(unittest.TestCase):
                 nova.validate(candidate)
 
     def test_full_patch_identity_and_native_selinux_retained(self):
-        data = (CI/'compat/nova-35004.patch').read_bytes()
+        data = (CI/'compat/nova-35204.patch').read_bytes()
         self.assertEqual(nova.sha(data), nova.COMPAT_NOVA)
         text = data.decode()
         self.assertEqual(text.count('+    case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:'), 1)

@@ -7,7 +7,7 @@ sys.path.insert(0,str(HERE.parent))
 from ci.publish import checked_guard6
 from ci.forgejo import CODE, COUNT, PIN
 from brene76.apply import apply as apply_brene76
-SUSFS='6d4da32f5c429585e237b7bcbaca3086681488af'
+SUSFS='90bb1e355dce7658cdf45f5a4b3ee063458bba06'
 HOOKS={'bin/zm-susfs-owner','bin/zm-patch-policy','bin/zm-bootguard','bin/zm-droidspaces-vfs','bin/zm-open-redirect','post-fs-data.sh','boot-completed.sh','service.sh'}
 def sha(data):return hashlib.sha256(data).hexdigest()
 
@@ -24,7 +24,7 @@ def validate(plan,helpers):
         raise RuntimeError(f'Guard6 requires the reviewed official Nova {CODE} source')
     if plan['susfs_commit']!=SUSFS or plan['susfs_version']!='v2.4.0':
         raise RuntimeError('Guard6 requires the reviewed latest SUSFS2.4.0 source')
-    if plan['profile']!='S928BXXU6EZJB-EUX-android14-6.1.162':raise RuntimeError('Guard6 firmware profile mismatch')
+    if plan['profile']!='S928BXXS6EZL1-EUX-android14-6.1.162':raise RuntimeError('Guard6 firmware profile mismatch')
     marker=helpers.parents[1]/'.build-center-plan.json'
     if json.loads(marker.read_text())!=plan:raise RuntimeError('Prepared Guard6 helpers belong to another build plan')
 
@@ -82,15 +82,15 @@ def package(helpers,plan,helper,output,susfs_tool):
         'id=meta-zeromount\nname=ZeroMount\n'
         f'version=v2.0.216-dev.guard6.13.brene76.susfs240.nova{code}.propwatchfix1.3d\n'
         'versionCode=2026120601\nauthor=Enginex0, KAOSLAB integration\n'
-        f'description=Guard6.13, 3D WebUI, SuSFS2.4.0 und Nova {code} fuer S928BXXU6EZJB EUX.\n'
+        f'description=Guard6.13, 3D WebUI, SuSFS2.4.0 und Nova {code} fuer S928BXXS6EZL1 EUX.\n'
         'metamodule=1\nbanner=banner.png\n'
     ).encode()
     for name in list(members):
         if name.startswith('README-SukiSU'):
-            members[name]=members[name].replace(b'EZIF',b'EZJB')
+            members[name]=members[name].replace(b'EZIF',b'EZL1')
     manifest=json.loads(members['build-manifest.json'])
     manifest.update(schema=6,revision=f'guard6-nova{code}-brene76-runtime-addon1.propwatchfix1.3d',susfs_source_pin=SUSFS,susfs_release_pin=SUSFS,
-        susfs_release_base=plan['susfs_release_base'],firmware='S928BXXU6EZJB',sukisu_family='nova',brene_version='0.0.76',
+        susfs_release_base=plan['susfs_release_base'],firmware='S928BXXS6EZL1',sukisu_family='nova',brene_version='0.0.76',
         sukisu_repository=plan['sukisu_repository'],sukisu_count=plan['sukisu_count'],
         sukisu_repository_url=plan['sukisu_repository_url'],module_design=plan['module_design'],module_design_sha256=sha(style),
         guard6_compatibility_notice=notice_id,
@@ -103,7 +103,7 @@ def package(helpers,plan,helper,output,susfs_tool):
     members['build-manifest.json']=(json.dumps(manifest,indent=2)+'\n').encode()
     members[f'README-Guard6.13-Nova{code}.md']=(f'''# Guard6.13 / BRENE76 / SukiSU Nova {code} / 3D WebUI
 
-Vollständiges bisheriges ZeroMount-Modul für SUSFS2.4.0 und S928BXXU6EZJB/EUX.
+Vollständiges bisheriges ZeroMount-Modul für SUSFS2.4.0 und S928BXXS6EZL1/EUX.
 Ursprüngliche Regeln, BRENE75, Properties, Settings und Boot-/Ownership-Backends bleiben erhalten.
 Die zusätzliche Kernel-Laufzeit-Sektion schaltet UID-Gating, Hidden-Name, Unicode und Symbol-Hiding für den aktuellen Boot.
 Öffnen und Aktualisieren lesen ausschließlich Status. Änderungen benötigen die bisherigen SUSFS-/BRENE-Freigaben und einen bestätigten Runtime-ABI-v1-Status.
@@ -118,7 +118,7 @@ Installation und Geräte-Boot dieses Pakets werden durch CI nicht geprüft.
     sums={n:sha(raw)+'  '+n+'\n' for n,raw in sorted(members.items())}
     members['SHA256SUMS']=''.join(sums.values()).encode()
     members['COMPAT-SHA256SUMS']=''.join(line for n,line in sums.items() if n not in mutable).encode()
-    target=output/f'ZeroMount-Guard6.13-BRENE76-SUSFS2.4.0-SukiSUNova{code}-EZJB-3D-arm64.zip'
+    target=output/f'ZeroMount-Guard6.13-BRENE76-SUSFS2.4.0-SukiSUNova{code}-EZL1-3D-arm64.zip'
     with zipfile.ZipFile(target,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as archive:
         for name,raw in sorted(members.items()):
             path=PurePosixPath(name)

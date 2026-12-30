@@ -1,4 +1,4 @@
-"""Reviewed Nova 35138 adapter; retain the Samsung manual-hook profile.
+"""Reviewed Nova 35204 adapter; retain the Samsung manual-hook profile.
 
 This adapter is intentionally bound to one full-history source pin. It keeps
 Nova's native SELinux implementation and adds the newest SUS_PATH command to
@@ -13,21 +13,21 @@ import re
 import shutil
 import subprocess
 
-PIN = 'fa770b1f0f3069a19a5e46a4389e6b32a11efb46'
+PIN = '0635e35c6e6348f3be3502b1cadc56dfa9684ba5'
 SOURCE_URL = 'https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git'
 TAG = 'v3.0.0-r1'
-SUSFS_PIN = '6d4da32f5c429585e237b7bcbaca3086681488af'
+SUSFS_PIN = '90bb1e355dce7658cdf45f5a4b3ee063458bba06'
 SUSFS_BASE = 'a2165b6f875b73e2f87d3c6f12814efac8de061d'
 GKI_PATCH_BASE = '9104e6b85a0c5af7b347cb2d52aeb1ff0a3b8fcb72c126422e4ac8a04576b171'
-GKI_PATCH_TARGET = '6f83c8472883644e0496f131116c031bbf9594ee2282e5f3b9f33a88459b9eb1'
+GKI_PATCH_TARGET = 'bb201a4f0194400f83667209845f9e70704a7ec30142fc5cd8baa84689d7fa20'
 GKI_BUILD_FILES = ('scripts/kallsyms.c', 'scripts/link-vmlinux.sh')
-CODE, COUNT = 35138, 4142
+CODE, COUNT = 35204, 4208
 COMPAT_BASE = '9defbe9f834aac26e70914f716a358ffae3c973e02bda2a39ca7d6c36f410b0b'
-COMPAT_NOVA = '9aad569bfc3f25c24245b7249eb9fabd53275ba48df6b5a20403da2b5c9fc130'
+COMPAT_NOVA = '1fd66deb7305798c8ba759e9f10538c5f7f65ce60148745a3fa1299eac3a4064'
 CERT = '947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef'
 PREVIOUS_SUSFS_HEADER = 'b3de6f8bba7b0c2adf63e4fb9777ccb2dc2916790b8fd085e8723e60f6dec25d'
 SUSFS_SOURCE_HASHES = {
-    'fs/susfs.c': ('eb192f62a9ec70b0c00b0e800d5734a7e51f357bb3d001e10d1e3be9f76e9b0d', '1ab3d666226169d12520db2536421b3e6804994eab934e946150781d11996e64'),
+    'fs/susfs.c': ('eb192f62a9ec70b0c00b0e800d5734a7e51f357bb3d001e10d1e3be9f76e9b0d', '2209efefe28046d056908b11bcda7ee8377ffbafb3cf8ef477c51e205798337f'),
     'include/linux/susfs.h': ('1dbe8e9d31211bf07eacf5c28054b7f3bb27d034565b88f1ddff371c356c4dd6', '763a502a37c3ffa3807ba2cab46af31807b8bd87cccb86d12e552d0532a96573'),
     'include/linux/susfs_def.h': ('cb441cb566d009bce20c1f4ce43fa10ce3472daafd0f37e144cdf1be87b3f88e', 'e8a1cee4b41bcdce43998ae337e60fca9888b2f8bea47074fe3b3377220794d8'),
 }
@@ -56,7 +56,7 @@ def validate(plan):
                 'sukisu_version_operator': '+', 'sukisu_tag': TAG,
                 'susfs_commit': SUSFS_PIN, 'susfs_release_base': SUSFS_BASE,
                 'susfs_version': 'v2.4.0',
-                'profile': 'S928BXXU6EZJB-EUX-android14-6.1.162'}
+                'profile': 'S928BXXS6EZL1-EUX-android14-6.1.162'}
     for key, value in expected.items():
         if plan.get(key) != value:
             raise RuntimeError('Unreviewed Nova source/profile field: '+key)
@@ -69,7 +69,7 @@ def prepare_nova_helpers(root, plan):
     helpers = Path(root)/'android14-6.1/build-helpers'
     compat = helpers/f'sukisu-{CODE}-susfs/compat.patch'
     current = sha(compat.read_bytes())
-    reviewed = Path(__file__).with_name('compat')/'nova-35138.patch'
+    reviewed = Path(__file__).with_name('compat')/'nova-35204.patch'
     if current not in (COMPAT_BASE, COMPAT_NOVA) or sha(reviewed.read_bytes()) != COMPAT_NOVA:
         raise RuntimeError('Nova compatibility patch requires exact reviewed pre/postimages')
     compat.write_bytes(reviewed.read_bytes())
@@ -79,7 +79,8 @@ def prepare_nova_helpers(root, plan):
                'sys.path.insert(0,str(Path(__file__).resolve().parent))\n'
                'from _center_nova import configure_main\nconfigure_main()\n')
     (helpers/f'configure-sukisu-{CODE}.py').write_text(wrapper, encoding='utf-8', newline='\n')
-    # UAPI6 remains native. Only its version arithmetic changed upstream.
+    prepare_nova_uapi(helpers)
+    # Only the native version arithmetic changed upstream.
     uapi = helpers/f'sukisu_{CODE}_uapi.py'
     text = uapi.read_text()
     old = f'40000 + int(git(source, \'rev-list\', \'--count\', \'HEAD\')) - 2815 != {CODE}'
@@ -159,6 +160,42 @@ def prepare_nova_helpers(root, plan):
     elif new not in text:
         raise RuntimeError('Runtime Image evidence return changed')
     runtime.write_text(text, encoding='utf-8', newline='\n')
+
+
+def prepare_nova_uapi(helpers):
+    """Nova 35204 has UAPI7: UID policy snapshots were added to UAPI6.
+
+    The audited helpers assert version 6. Move those assertions to 7 and
+    require the added interface, so an older header is still rejected.
+    """
+    uapi = helpers/f'sukisu_{CODE}_uapi.py'
+    text = uapi.read_text(encoding='utf-8')
+    text = once(text, "'KERNEL_SU_UAPI_VERSION = 6;', 'EVENT_SERVICES = 4;', 'KSU_IOCTL_LOOKUP_SYMBOLS'",
+                "'KERNEL_SU_UAPI_VERSION = 7;', 'EVENT_SERVICES = 4;', 'KSU_IOCTL_LOOKUP_SYMBOLS',\n"
+                "                  'KSU_IOCTL_GET_UID_POLICY_SNAPSHOT', 'KSU_IOCTL_GET_UID_POLICY_EVENT_FD', "
+                "'KSU_IOCTL_CHECK_FASTBOOTD'")
+    text = once(text, "('KERNEL_SU_UAPI_VERSION', 6)", "('KERNEL_SU_UAPI_VERSION', 7)")
+    if text.count('uapi_version=6') != 2:
+        raise RuntimeError('Native UAPI receipts changed')
+    text = text.replace('uapi_version=6', 'uapi_version=7').replace('UAPI6', 'UAPI7')
+    uapi.write_text(text, encoding='utf-8', newline='\n')
+
+    session = helpers/f'su-session-{CODE}/apply.py'
+    text = once(session.read_text(encoding='utf-8'), r'KERNEL_SU_UAPI_VERSION\s*=\s*6\s*;',
+                r'KERNEL_SU_UAPI_VERSION\s*=\s*7\s*;')
+    session.write_text(text.replace('UAPI6', 'UAPI7'), encoding='utf-8', newline='\n')
+
+    bindings = helpers/f'test-sukisu-{CODE}-bindings.py'
+    text = bindings.read_text(encoding='utf-8')
+    for old, new in (('KERNEL_SU_UAPI_VERSION: __u32 = 6;', 'KERNEL_SU_UAPI_VERSION: __u32 = 7;'),
+                     ('KERNEL_SU_UAPI_VERSION : __u32 = 6 ;', 'KERNEL_SU_UAPI_VERSION : __u32 = 7 ;'),
+                     ("replace('= 6;', '= 4;')", "replace('= 7;', '= 4;')"),
+                     ("result['uapi_version'], 6)", "result['uapi_version'], 7)"),
+                     ('KERNEL_SU_UAPI_VERSION=6', 'KERNEL_SU_UAPI_VERSION=7')):
+        if old not in text:
+            raise RuntimeError('Reviewed bindings fixture changed: '+old)
+        text = text.replace(old, new)
+    bindings.write_text(text.replace('UAPI6', 'UAPI7'), encoding='utf-8', newline='\n')
 
 
 def prepare_nova_kpm(directory):
@@ -275,7 +312,11 @@ def sus_path_guard(text, add):
     begin, end = definition(text, 'susfs_is_inode_sus_path')
     body = text[begin:end]
     if add:
-        body = once(body, '\tif (uid < 10000) {', UID_GUARD+'\tif (uid < 10000) {')
+        anchors = [a for a in ('\t// Make sure we target for user apps only.\n\tif (uid < 10000)\n',
+                               '\tif (uid < 10000) {') if a in body]
+        if len(anchors) != 1:
+            raise RuntimeError('Reviewed SUS_PATH app-UID anchor changed')
+        body = once(body, anchors[0], UID_GUARD+anchors[0])
     else:
         body = once(body, UID_GUARD, '')
     return text[:begin]+body+text[end:]
@@ -306,7 +347,7 @@ def review_native_gki_delta(base, target):
             'samsung_vfs_port_retained': True,
             'upstream_kallsyms_build_sources': list(GKI_BUILD_FILES),
             'compile_time_symbol_pruning_for_kpm': False,
-            'symbol_filter_on_ezjb': 'existing runtime ABI v1',
+            'symbol_filter_on_ezl1': 'existing runtime ABI v1',
             'equivalent_include_guards_require': ['CONFIG_KSU_SUSFS=y',
                 'CONFIG_KSU_SUSFS_SUS_PATH=y', 'CONFIG_KSU_SUSFS_OPEN_REDIRECT=y'],
             'remaining_nonfunctional_changes': ['hot attributes', 'comments', 'patch offsets and context'],
@@ -443,7 +484,11 @@ def test_sus_path(common, cc, work, *, upstream_pin=SUSFS_PIN):
         'f76b81f2a6bf98e4029cc0c823c054edbec29803': True,
         '795ea7abd1049927665d36935b546a13a9d04a4f': False,
         '6d4da32f5c429585e237b7bcbaca3086681488af': False,
+        '90bb1e355dce7658cdf45f5a4b3ee063458bba06': False,
     }[upstream_pin]
+    # Since 90bb1e35 a task whose seccomp filter was removed (a root-allowed
+    # app) always sees the marked paths.
+    root_visible = upstream_pin == '90bb1e355dce7658cdf45f5a4b3ee063458bba06'
     common, work = Path(common), Path(work)
     work.mkdir(parents=True, exist_ok=True)
     source = (common/'fs/susfs.c').read_text()
@@ -458,6 +503,9 @@ def test_sus_path(common, cc, work, *, upstream_pin=SUSFS_PIN):
                                                        'likely(susfs_is_uid_allowed_for_sus_path(uid))'),
                 'missing-android-user-normalization': once(production,
                     'uid_t uid = current_uid().val % 100000;', 'uid_t uid = current_uid().val;')}
+    if root_visible:
+        variants['missing-root-visibility'] = once(
+            production, '\tif (!current->seccomp.mode)\n\t\treturn false;\n', '')
     if any(value == production for name, value in variants.items() if name != 'production'):
         raise RuntimeError('SUS_PATH semantic negative control was not changed')
     prefix = r'''
@@ -468,6 +516,9 @@ typedef unsigned int uid_t;
 struct kuid_t { uid_t val; };
 static uid_t caller_uid;
 static bool gate_permit = true;
+struct task { struct { int mode; } seccomp; };
+static struct task current_task = {{2}};
+static struct task *current __attribute__((unused)) = &current_task;
 static struct kuid_t current_uid(void) { return (struct kuid_t){caller_uid}; }
 static bool susfs_uid_gate_current(void) __attribute__((unused));
 static bool susfs_uid_gate_current(void) { return gate_permit; }
@@ -493,7 +544,7 @@ static bool test_bit(unsigned int bit, const unsigned long *bits) {
     return (bits[bit/(8*sizeof(unsigned long))] >> (bit%(8*sizeof(unsigned long)))) & 1UL;
 }
 '''
-    prefix += f'\n#define EXPECT_ISOLATED_VISIBLE {int(isolated_visible)}\n'
+    prefix += f'\n#define EXPECT_ISOLATED_VISIBLE {int(isolated_visible)}\n#define EXPECT_ROOT_VISIBLE {int(root_visible)}\n'
     suffix = r'''
 static void allow(struct susfs_sus_path_uid_filter_bitmap *bitmap, unsigned int uid) {
     unsigned int bit = uid - SUSFS_UID_FILTER_MIN_UID;
@@ -525,7 +576,10 @@ int main(void) {
         caller_uid=isolated_uids[i];
         if (susfs_is_inode_sus_path(&inode) == EXPECT_ISOLATED_VISIBLE) return 22;
     }
-    caller_uid=10024; gate_permit=false;
+    caller_uid=10024; current_task.seccomp.mode=0;
+    if (susfs_is_inode_sus_path(&inode) == EXPECT_ROOT_VISIBLE) return 23;
+    current_task.seccomp.mode=2;
+    gate_permit=false;
     if (susfs_is_inode_sus_path(&inode)) return 13;
     gate_permit=true; inode.i_mapping=&plain;
     if (susfs_is_inode_sus_path(&inode)) return 14;

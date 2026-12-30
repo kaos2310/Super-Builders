@@ -8,12 +8,12 @@ else:
     from versions import FORGEJO_REPOSITORY, FORGEJO_URL, identify
 
 
-PIN = "fa770b1f0f3069a19a5e46a4389e6b32a11efb46"
-CODE = 35138
-COUNT = 4142
+PIN = "0635e35c6e6348f3be3502b1cadc56dfa9684ba5"
+CODE = 35204
+COUNT = 4208
 TAG = "v3.0.0-r1"
 BUILT_ZYGISK_PIN = "ffab71a2f3b46f09c369a738097ce30f3f7e9b1e"
-PROFILE = "S928BXXU6EZJB-EUX-android14-6.1.162"
+PROFILE = "S928BXXS6EZL1-EUX-android14-6.1.162"
 
 
 def git(path, *args):
@@ -60,8 +60,8 @@ def resolve(source):
         "sukisu_count": COUNT, "sukisu_tag": TAG,
         "sukisu_message": git(source, "show", "-s", "--format=%s", "HEAD"),
         "built_zygisk_commit": BUILT_ZYGISK_PIN,
-        "release_tag": f"s928b-ezjb-suki{CODE}-susfs{version}-{pair}",
-        "profile": PROFILE, "firmware": "S928BXXU6EZJB", "manager": None,
+        "release_tag": f"s928b-ezl1-suki{CODE}-susfs{version}-{pair}",
+        "profile": PROFILE, "firmware": "S928BXXS6EZL1", "manager": None,
         "module_design": "zeromount-3d",
         "guard6_compatibility_notice": "brene-v0.0.77-zygisk-detach",
     }

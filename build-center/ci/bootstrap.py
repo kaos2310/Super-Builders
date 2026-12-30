@@ -33,8 +33,8 @@ def validate(plan):
         raise ValueError('Invalid reviewed source/version mapping')
     if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:[\w.+-]*)', plan['susfs_version']):
         raise ValueError('Invalid SuSFS version')
-    if plan['profile'] != 'S928BXXU6EZJB-EUX-android14-6.1.162':
-        raise ValueError('Only the audited S928B/EZJB profile is supported')
+    if plan['profile'] != 'S928BXXS6EZL1-EUX-android14-6.1.162':
+        raise ValueError('Only the audited S928B/EZL1 profile is supported')
     if not re.fullmatch(r'v[\w.+-]+', plan['sukisu_tag']):
         raise ValueError('Invalid SukiSU tag')
 
@@ -56,6 +56,13 @@ def prepare(root, plan):
         text=text.replace(OLD_PIN, pin).replace(OLD_PIN[:8], pin[:8])
         text=re.sub(r'(?<![0-9a-f])41165(?![0-9a-f])',code,text)
         return re.sub(r'(?<![0-9a-f])3980(?![0-9a-f])',str(plan['sukisu_count']),text)
+    # The builder also carries ReSukiSU helpers whose version numbers can equal a
+    # Nova version. Move those unrelated directories out of the rename's way.
+    if code != OLD_CODE:
+        for path in list(helper.iterdir()):
+            target = path.with_name(path.name.replace(OLD_CODE, code))
+            if OLD_CODE in path.name and target.exists():
+                target.rename(target.with_name('unused-resukisu-'+target.name))
     # Only these audited source/helper surfaces are involved in the new build.
     for base in (helper, root / '.github/workflows'):
         for path in list(base.rglob('*')):
