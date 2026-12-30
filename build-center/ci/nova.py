@@ -236,6 +236,10 @@ def prepare_nova_kpm(directory):
     text = once(text, "    archive=work/(GNU_NAME+'.tar.xz')",
                 "    restore_secret_handling(engine)\n    archive=work/(GNU_NAME+'.tar.xz')")
     text = once(text, "'https://github.com/SukiSU-Ultra/SukiSU_KernelPatch_patch.git'", 'ENGINE_URL')
+    # Upstream rebased main on 21 December, so a clone no longer contains the pin.
+    text = once(text, "        subprocess.run(['git','-C',str(engine),'checkout','-q','--detach',ENGINE_PIN],check=True)\n",
+                "        subprocess.run(['git','-C',str(engine),'fetch','-q','origin',ENGINE_PIN],check=True)\n"
+                "        subprocess.run(['git','-C',str(engine),'checkout','-q','--detach',ENGINE_PIN],check=True)\n")
     text = once(text, "'kernelpatch_pin':ENGINE_PIN,'gnu_archive_sha256':GNU_SHA,",
                 "'kernelpatch_pin':ENGINE_PIN,'gnu_archive_sha256':GNU_SHA,\n"
                 "            'secret_handling_sha256':SECRET_HANDLING_SHA256,")
