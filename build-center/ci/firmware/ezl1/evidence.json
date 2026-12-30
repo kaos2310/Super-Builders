@@ -1,0 +1,117 @@
+{
+  "baseline_run": 38052119990,
+  "baseline_commit": "39a0f50491823634b15358e527dea9411fe46974",
+  "target_firmware": "S928BXXS6EZL1",
+  "stock_banner": "Linux version 6.1.162-android14-11-34343818-abS928BXXS6EZL1 (build-user@build-host) (Android (10087095, +pgo, +bolt, +lto, -mlgo, based on r487747c) clang version 17.0.2 (https://android.googlesource.com/toolchain/llvm-project d9f89f4d16663d5012e5c09495f3b30ece3d2362), LLD 17.0.2) #1 SMP PREEMPT Mon Dec  7 05:21:28 UTC 2026",
+  "stock_config_sha256": "fded9d39b569ce979cef984d2dc70a334b11c951f6c87a3de8119ba496554ebb",
+  "stock_config_identical_to_zzi4": true,
+  "strict_baseline_symbols_verified": 2485,
+  "gunyah_import_symbols_verified": 11,
+  "module_files": 882,
+  "unique_modules": 543,
+  "archives": {
+    "ap": {
+      "bytes": 22210939003,
+      "md5_verified": true,
+      "name": "AP_S928BXXS6EZL1_S928BXXS6EZL1_MQB118238350_REV00_user_low_ship_MULTI_CERT_meta_OS17.tar.md5",
+      "sha256": "712d5fbb69ce95cc6973f4f17b5f5494e0f18a5af246d1c42050ba8a4b9d6a7c",
+      "tar_md5": "3ce638e3cf4b2890507888356dd9a3d8"
+    },
+    "bl": {
+      "bytes": 103731313,
+      "md5_verified": true,
+      "name": "BL_S928BXXS6EZL1_S928BXXS6EZL1_MQB118238350_REV00_user_low_ship_MULTI_CERT.tar.md5",
+      "sha256": "a9eceb7862729a75ebe3c8cc3f2160cff1facc1ae66edc0a28e6b7845cfbdd6d",
+      "tar_md5": "362cac5d6ac59e4667b837a113548276",
+      "images": {
+        "vbmeta.img": {
+          "avb_flags": 0,
+          "bytes": 8896,
+          "sha256": "16b091118b48e722a0fec3f19138f9132dd3c6c0a013d09b012ddf69efd01c94"
+        },
+        "NON-HLOS.bin": {
+          "bytes": 110621184,
+          "sha256": "f7d9e2b5659bb99553815171300a811da437d24f99a85864fcee44396e9c4e37"
+        }
+      }
+    },
+    "cp": {
+      "bytes": 84582510,
+      "md5_verified": true,
+      "name": "CP_S928BXXS6EZL1_CP37772776_MQB118238350_REV00_user_low_ship_MULTI_CERT.tar.md5",
+      "sha256": "a2954ab9da8cc28e6be986afbf4a389090be10a74f34e1c3876b91a9acb5384f",
+      "tar_md5": "fcf188bcf01cbbd3a7817389add3d248",
+      "images": {
+        "modem.bin": {
+          "bytes": 184676864,
+          "sha256": "9faf876a37106f52a611e83c9d1a85e1c7eebd1dfea3cd76927092d7ec72282a"
+        }
+      }
+    },
+    "csc": {
+      "bytes": 378296424,
+      "md5_verified": true,
+      "name": "CSC_OXM_S928BOXM6EZL1_MQB118238350_REV00_user_low_ship_MULTI_CERT.tar.md5",
+      "sha256": "2a04ea8643f49780ae3a687c5a0276c277749f760daa91cb1e2e3c9b408e3f7b",
+      "tar_md5": "8e19a71015072701c67639441becf8f8"
+    },
+    "home_csc": {
+      "bytes": 378255469,
+      "md5_verified": true,
+      "name": "HOME_CSC_OXM_S928BOXM6EZL1_MQB118238350_REV00_user_low_ship_MULTI_CERT.tar.md5",
+      "sha256": "a010591fbba5607802138ba39329e3c66e7cb1b1d637039bef6f7461e8a61057",
+      "tar_md5": "a8b8a32edc9b06d9d1bbae01291ccb12"
+    },
+    "keep_oem_unlock_bl": {
+      "name": "not-supplied",
+      "tar_md5": "not-supplied",
+      "sha256": "not-supplied",
+      "vbmeta_img_sha256": "not-supplied",
+      "vbmeta_flags": "not-supplied",
+      "compatibility": "not-supplied",
+      "md5_verified": false
+    }
+  },
+  "stock_images": {
+    "boot_img_sha256": "b5da028694bb5dfa44280a2cbcd0f52bd9615938db1c5a4cc2c2a0e2fc29f668",
+    "init_boot_img_sha256": "40abc57a2f8d57057a0f984683b894027230f2406d45a33d6903bf583dfe7b90",
+    "vendor_boot_img_sha256": "ad599fb929df99e423ce5060be0d70330e56e7d12800805d88bc0293b65a3b86",
+    "dtbo_img_sha256": "75c1d3a41dc4b3da57cec9f4aa402843602ee86707f5f8818bc5e1ef878fc7f9",
+    "system_dlkm_img_sha256": "b8d02e0f6a7f8c5e86aa4f4db8124fceb79036506ea34a17d618e5e7adfcd53d",
+    "vendor_dlkm_img_sha256": "5501e33ab60298e2c2cdb1db2e6c3912082540a2eb7cc55a6578c13d4e1ca74e",
+    "vbmeta_img_sha256": "16b091118b48e722a0fec3f19138f9132dd3c6c0a013d09b012ddf69efd01c94",
+    "apnhlos_bin_sha256": "f7d9e2b5659bb99553815171300a811da437d24f99a85864fcee44396e9c4e37",
+    "modem_bin_sha256": "9faf876a37106f52a611e83c9d1a85e1c7eebd1dfea3cd76927092d7ec72282a"
+  },
+  "device_boot_verified": false,
+  "source_basis": "Audited Samsung DZG1/ZZHL port onto pinned AOSP Linux 6.1.162, as in baseline run",
+  "strict_crc_baseline": "samsung-e3q-zzi4-dlkm-crc-baseline.tsv",
+  "strict_crc_baseline_revalidation": "All 2485 entries revalidated against the 5471 import CRCs of the original EZL1 modules",
+  "framework_android_release_from_ap_metadata": "17",
+  "stock_config_identical_to_audited_baseline": true,
+  "feature_reference_run": 44836464612,
+  "feature_reference_commit": "ce6ecb674e0c9a68cce861077d714d9225933ff9",
+  "stock_kernel_sha256": "57501919304e21dc20c9b173bae6211da8cd5856d2b461e31c4baf52b2239411",
+  "module_files_by_partition": {
+    "vendor_boot": 411,
+    "vendor_dlkm": 351,
+    "system_dlkm": 120
+  },
+  "normalized_stock_import_crcs_sha256": "cf9ea62c6f64840a2659175e7ff6584bf04af95e24ad105cf4043dab773993e8",
+  "stock_gunyah_qcom": {
+    "file": "vendor_boot/ramdisk0/lib/modules/gunyah_qcom.ko",
+    "sha256": "5845c8897a0896abe40abce3f2332891ddd1471967651f9b10c5fed62e79957e",
+    "count_import_crcs": 11,
+    "matches_reference_stock": false
+  },
+  "firmware_zip": {
+    "bytes": 20662104240,
+    "sha256": "abe260b21e2c21a692906030b3e5e8804fd785b4cb5010b32addf6270622ce42"
+  },
+  "added_stock_imports_since_ezjb": [
+    "__mmdrop"
+  ],
+  "removed_stock_imports_since_ezjb": [],
+  "common_stock_import_crcs_identical_to_ezjb": true,
+  "exact_ezl1_samsung_source_verified": false
+}
