@@ -59,8 +59,13 @@ class NovaFixtures(unittest.TestCase):
     def resusfs(self):
         members={**self.common(),**self.ui,**self.controls,'ReSuSFS.sh':b'original dispatcher',
             'bin/resusfs-path-filter':b'additive adapter','webroot/index.html':b'original UI + addons',
-            'webroot/assets/resusfs-path-filter.mjs':b'additive UI'}
-        manifest={'module_id':'ReSuSFS','revision':'r3','sukisu_family':'nova',
+            'webroot/assets/resusfs-path-filter.mjs':b'additive UI',
+            'bin/resusfs-brene':b'BRENE control','webroot/assets/resusfs-brene.mjs':b'BRENE UI',
+            'webroot/assets/resusfs-path-lists.mjs':b'BRENE lists',
+            'boot-completed.sh':b'sh "$MODDIR/bin/resusfs-brene" restore\n',
+            'post-fs-data.sh':b'sh "$MODDIR/bin/resusfs-brene" early\n'}
+        manifest={'module_id':'ReSuSFS','revision':'r4','brene_version':'0.0.79',
+            'brene_functions':{'new_switches_default_enabled':False,'saving_changes_running_kernel':False},'sukisu_family':'nova',
             'sukisu_repository':self.plan['sukisu_repository'],'sukisu_count':4008,'sukisu_code':35004,
             'sukisu_source_pin':self.plan['sukisu_commit'],'susfs_source_pin':self.plan['susfs_commit'],
             'susfs_version':'v2.4.0','target_profile':self.plan['profile'],
@@ -78,7 +83,7 @@ class NovaFixtures(unittest.TestCase):
 class ReSuSFSPublicationTests(NovaFixtures):
     def test_matching_complete_nova_package_accepted(self):
         members,manifest=self.resusfs();path=self.write(members,manifest)
-        self.assertEqual(publish.checked_resusfs(path,self.plan)['revision'],'r3')
+        self.assertEqual(publish.checked_resusfs(path,self.plan)['revision'],'r4')
     def test_wrong_kernel_source_family_profile_or_preservation_rejected(self):
         members,original=self.resusfs()
         changes={'sukisu_code':41179,'sukisu_count':4009,'sukisu_source_pin':'0'*40,
@@ -91,7 +96,8 @@ class ReSuSFSPublicationTests(NovaFixtures):
                 publish.checked_resusfs(self.write(members,{**original,key:value}),self.plan)
     def test_missing_addon_or_original_ui_rejected_even_with_new_checksums(self):
         original,manifest=self.resusfs()
-        for name in ('bin/resusfs-path-filter','webroot/assets/resusfs-path-filter.mjs',*self.ui.keys()):
+        for name in ('bin/resusfs-path-filter','webroot/assets/resusfs-path-filter.mjs','bin/resusfs-brene',
+                     'webroot/assets/resusfs-brene.mjs','boot-completed.sh','post-fs-data.sh',*self.ui.keys()):
             members=dict(original);members.pop(name)
             with self.subTest(name=name),self.assertRaises(RuntimeError):
                 publish.checked_resusfs(self.write(members,manifest),self.plan)
@@ -126,6 +132,13 @@ class ReSuSFSPublicationTests(NovaFixtures):
                 publish.checked_resusfs(self.write({**original,name:b'not ELF'},manifest),self.plan)
         with self.assertRaises(RuntimeError):
             publish.checked_resusfs(self.write(original,{**manifest,'susfs_tool_sha256':'0'*64}),self.plan)
+    def test_brene_functions_that_start_enabled_or_live_are_rejected(self):
+        members,manifest=self.resusfs()
+        for change in ({'brene_version':'0.0.77'},{'brene_functions':None},
+             {'brene_functions':{'new_switches_default_enabled':True,'saving_changes_running_kernel':False}},
+             {'brene_functions':{'new_switches_default_enabled':False,'saving_changes_running_kernel':True}}):
+            with self.subTest(change=change),self.assertRaises(RuntimeError):
+                publish.checked_resusfs(self.write(members,{**manifest,**change}),self.plan)
     def test_uid_filter_mutation_on_read_or_wrong_allowlist_semantics_rejected(self):
         members,manifest=self.resusfs()
         for key,value in [('command','set_priority_uid_filter'),('kernel_command_hex','0x55553'),

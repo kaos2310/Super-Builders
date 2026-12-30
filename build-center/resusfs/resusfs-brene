@@ -1,0 +1,328 @@
+#!/system/bin/sh
+# Optional BRENE 0.0.79 functions for ReSuSFS. Saving never changes the running
+# kernel; selected functions are applied once per start by the boot scripts.
+PATH=/data/adb/ksu/bin:$PATH
+ROOT=${RESUSFS_ROOT:-}
+BINDIR=${0%/*}
+MODDIR=${RESUSFS_MODDIR:-${BINDIR%/*}}
+PERSISTENT="$ROOT/data/adb/ReSuSFS"
+CONTROL=${RESUSFS_CONTROL:-$MODDIR/bin/resusfs-control}
+TOOL=${RESUSFS_SUSFS_TOOL:-$MODDIR/bin/ksu_susfs}
+OPTIONS="$PERSISTENT/brene-options"
+RESULT="$PERSISTENT/brene-result"
+REDIRECTS="$PERSISTENT/brene-redirects"
+LOCK="$PERSISTENT/brene.lock"
+HASH="$PERSISTENT/brene-boot-hash"
+MARKER="$ROOT/data/adb/brezygisk/unmount"
+STORAGE="$ROOT/storage/emulated/0"
+KEYS="hide_adb_socket hide_ksu_directories hide_vector_injection hide_all_apps_with_uid_10000_and_above filter_tmp_with_exceptions filter_sdcard_with_exceptions hide_gapps spoof_hosts spoof_libstagefright hide_lineage_strings hide_oem_unlocking_toggle sanitize_build_fingerprint disable_child_process_restrictions shrink_buffer_size"
+
+say() { printf 'ReSuSFS/BRENE: %s\n' "$1" >&2; }
+key_valid() { case " $KEYS " in *" $1 "*) case "$1" in ''|*' '*) return 1;; esac;; *) return 1;; esac; }
+scope_valid() { case "$1" in tmp|sdcard|app-dirs) return 0;; *) return 1;; esac; }
+feature() { "$TOOL" show enabled_features 2>/dev/null | grep -qx "CONFIG_KSU_SUSFS_$1"; }
+prerequisites() { [ "$("$TOOL" show version 2>/dev/null)" = v2.4.0 ] && feature SUS_PATH; }
+allowed() { "$CONTROL" allowed && { prerequisites || { say 'SUSFS 2.4.0 mit SUS_PATH erforderlich.'; return 65; }; }; }
+get_option() {
+    # Read as data only. A missing file, key or invalid value means off.
+    [ "$(sed -n "s/^$1=//p" "$OPTIONS" 2>/dev/null | tail -n 1)" = true ]
+}
+brezygisk() { [ -e "$MARKER" ]; }
+
+normalize_list() {
+    LC_ALL=C awk -v scope="$1" '
+        {
+            bytes += length($0) + 1
+            if (bytes > 8192) exit 64
+            sub(/\r$/, "")
+            gsub(/^[ \t]+|[ \t]+$/, "")
+            if ($0 == "" || /^#/) next
+            if (length($0) > 255 || $0 == "." || $0 == "..") exit 64
+            if (scope == "app-dirs") {
+                if ($0 !~ /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/) exit 64
+            } else {
+                invalid = $0
+                gsub(/[-A-Za-z0-9_.*? ]|\[|\]/, "", invalid)
+                if (invalid != "") exit 64
+            }
+            if (!seen[$0]++) print
+        }
+    '
+}
+get_list() {
+    [ -f "$PERSISTENT/brene-paths-$1" ] || return 0
+    normalize_list "$1" < "$PERSISTENT/brene-paths-$1"
+}
+list_json() {
+    local list
+    list=$(get_list "$1") || return 65
+    printf '%s\n' "$list" | awk 'BEGIN{printf "["} NF{printf "%s\"%s\"",comma,$0;comma=","} END{printf "]"}'
+}
+normalize_hash() {
+    local value
+    value=$(printf '%s' "$1" | tr 'A-F' 'a-f')
+    case "$value" in *[!0-9a-f]*) return 64;; esac
+    [ "${#value}" -eq 64 ] || [ -z "$value" ] || return 64
+    printf '%s\n' "$value"
+}
+get_hash() { [ ! -f "$HASH" ] || normalize_hash "$(cat "$HASH")"; }
+boot_id() { cat "$ROOT/proc/sys/kernel/random/boot_id"; }
+last_boot() {
+    local boot code
+    read -r boot code 2>/dev/null < "$RESULT" || { echo none; return; }
+    [ "$boot" = "$(boot_id)" ] || { echo none; return; }
+    if [ "$code" = 0 ]; then echo applied; else echo failed; fi
+}
+status() {
+    local key value sep='' ready=false writable=false tmp sdcard dirs hash
+    tmp=$(list_json tmp) && sdcard=$(list_json sdcard) && dirs=$(list_json app-dirs) || { say 'Gespeicherte Pfadliste ist ungültig.'; return 65; }
+    hash=$(get_hash) || hash=''
+    prerequisites && ready=true
+    [ "$ready" = true ] && "$CONTROL" allowed >/dev/null 2>&1 && writable=true
+    printf '{"schema":1,"owner":"ReSuSFS","version":"0.0.79","write_allowed":%s,"prerequisites_present":%s,"values":{' "$writable" "$ready"
+    for key in $KEYS; do
+        if get_option "$key"; then value=true; else value=false; fi
+        printf '%s"%s":%s' "$sep" "$key" "$value"; sep=,
+    done
+    if brezygisk; then value=true; else value=false; fi
+    printf ',"brezygisk_unmount":%s},"path_lists":{"tmp":%s,"sdcard":%s,"app-dirs":%s},"verified_boot_hash":"%s","last_boot":"%s","application":"next_boot"}\n' "$value" "$tmp" "$sdcard" "$dirs" "$hash" "$(last_boot)"
+}
+
+locked() {
+    umask 077
+    mkdir -p "$PERSISTENT" || exit 1
+    mkdir "$LOCK" 2>/dev/null || { say 'Eine andere Änderung läuft noch.'; exit 75; }
+    trap 'rm -f "$PERSISTENT"/brene-*.tmp.$$;rmdir "$LOCK" 2>/dev/null' EXIT
+}
+set_option() (
+    [ "$#" = 2 ] || exit 64
+    case "$2" in true|false) ;; *) exit 64;; esac
+    if [ "$1" = brezygisk_unmount ]; then
+        # Independent of SUSFS ownership: this file belongs to BreZygisk.
+        if [ "$2" = false ]; then rm -f "$MARKER"; exit $?; fi
+        [ -e "$MARKER" ] || { mkdir -p "${MARKER%/*}" && : > "$MARKER"; }
+        exit $?
+    fi
+    key_valid "$1" || exit 64
+    allowed || exit 65
+    locked
+    temp="$OPTIONS.tmp.$$"
+    { [ ! -f "$OPTIONS" ] || awk -v key="$1" 'index($0,key "=")!=1' "$OPTIONS"; printf '%s=%s\n' "$1" "$2"; } > "$temp" && mv -f "$temp" "$OPTIONS"
+)
+set_list() (
+    [ "$#" = 2 ] && scope_valid "$1" || exit 64
+    value=$(printf '%s' "$2" | normalize_list "$1") || exit 64
+    allowed || exit 65
+    locked
+    temp="$PERSISTENT/brene-paths-$1.tmp.$$"
+    { [ -z "$value" ] || printf '%s\n' "$value"; } > "$temp" && mv -f "$temp" "$PERSISTENT/brene-paths-$1"
+)
+
+set_hash() (
+    [ "$#" = 1 ] || exit 64
+    value=$(normalize_hash "$1") || exit 64
+    allowed || exit 65
+    locked
+    printf '%s\n' "$value" > "$HASH.tmp.$$" && mv -f "$HASH.tmp.$$" "$HASH"
+)
+early() {
+    # Property only, before zygote starts. Hardware attestation is unaffected.
+    local value
+    # Nothing can hold the lock this early; clear one left by a power loss.
+    rmdir "$LOCK" 2>/dev/null
+    value=$(get_hash) || { say 'Gespeicherter Boot-Hash ist ungültig.'; return 65; }
+    [ -n "$value" ] || return 0
+    "$CONTROL" owner-allowed || return 65
+    resetprop -n ro.boot.vbmeta.digest "$value"
+}
+
+hide_path() { "$TOOL" add_sus_path_loop "$1"; }
+wait_storage() {
+    # User storage appears after the first unlock. Only tests set a limit.
+    local left=${RESUSFS_STORAGE_WAIT:-}
+    until [ -d "$STORAGE/Android" ]; do
+        [ "$left" != 0 ] || { say 'Benutzerspeicher nicht bereit.'; return 66; }
+        [ -z "$left" ] || left=$((left - 1))
+        sleep 1
+    done
+}
+hide_app_dirs() {
+    # Package names on stdin; folders stay in place and only their view changes.
+    local package kind rc=0
+    while IFS= read -r package; do
+        [ -n "$package" ] || continue
+        for kind in data media obb; do
+            [ -d "$STORAGE/Android/$kind/$package" ] || continue
+            hide_path "/storage/emulated/0/Android/$kind/$package" || rc=$?
+        done
+    done
+    return "$rc"
+}
+excepted() {
+    local name=$1 pattern
+    while IFS= read -r pattern; do
+        [ -n "$pattern" ] || continue
+        # Interpreted only by case, never executed.
+        case "$name" in $pattern) return 0;; esac
+    done <<LIST
+$2
+LIST
+    return 1
+}
+filter_folder() {
+    local scope=$1 dir=$2 list path name rc=0
+    list=$(get_list "$scope") || { say "Ausnahmeliste $scope ungültig."; return 65; }
+    [ -d "$ROOT$dir" ] || { say "Ordner nicht bereit: $dir"; return 66; }
+    for path in "$ROOT$dir"/*; do
+        [ -e "$path" ] && [ ! -L "$path" ] || continue
+        name=${path##*/}
+        if [ "$scope" = sdcard ]; then
+            case "$name" in Alarms|Android|Audiobooks|DCIM|Documents|Download|Movies|Music|Notifications|Pictures|Podcasts|Recordings|Ringtones) continue;; esac
+        fi
+        excepted "$name" "$list" || hide_path "$dir/$name" || rc=$?
+    done
+    return "$rc"
+}
+map_vector() {
+    local path rc=0
+    feature SUS_MAP || { say 'SUS_MAP fehlt im Kernel.'; return 65; }
+    for path in "$ROOT"/data/adb/modules/zygisk_vector/zygisk/*; do
+        [ ! -f "$path" ] || "$TOOL" add_sus_map "${path#"$ROOT"}" || rc=$?
+    done
+    return "$rc"
+}
+filter_all_uids() {
+    local list
+    feature PRIORITY_UID_FILTER || { say 'PRIORITY_UID_FILTER fehlt im Kernel.'; return 65; }
+    list=$(LC_ALL=C awk '
+        NF { if ($1 !~ /^[A-Za-z0-9_.]+$/ || length($1) > 255 || $2 !~ /^[0-9]+$/) exit 65
+             if ($2 >= 10000 && !seen[$1]++) result = result (result ? "," : "") $1 }
+        END { print (result ? result : ",") }' "$ROOT/data/system/packages.list") || { say 'App-Liste nicht lesbar.'; return 65; }
+    [ "${#list}" -le 65534 ] || { say 'App-Liste zu lang.'; return 65; }
+    "$TOOL" set_priority_uid_filter "$list"
+}
+hide_gapps() {
+    local dir path rc=0 found="$PERSISTENT/brene-gapps.tmp.$$"
+    feature SUS_MAP || { say 'SUS_MAP fehlt im Kernel.'; return 65; }
+    {
+        for dir in /system /system_ext /vendor /product /data/misc /data/dalvik-cache /data/resource-cache; do
+            [ ! -d "$ROOT$dir" ] || find "$ROOT$dir" -iname '*gapps*' \( -type f -o -type d \)
+        done
+        [ ! -d "$ROOT/data" ] || find "$ROOT/data" -maxdepth 1 -iname '*gapps*' \( -type f -o -type d \)
+    } > "$found" || return 1
+    while IFS= read -r path; do
+        [ -e "$path" ] || continue
+        [ ! -f "$path" ] || "$TOOL" add_sus_map "${path#"$ROOT"}" || rc=$?
+        hide_path "${path#"$ROOT"}" || rc=$?
+    done < "$found"
+    return "$rc"
+}
+redirect() {
+    local target=$1 view=$2
+    [ -f "$ROOT$target" ] || return 0
+    if awk -v target="$target" '$1==target{found=1} END{exit !found}' "$PERSISTENT/open_redirect.txt" 2>/dev/null; then
+        say "Eigene OPEN_REDIRECT-Regel hat Vorrang: $target"
+        return 65
+    fi
+    # The view needs the identity of the file that it stands in for.
+    # Android's own chcon has no --reference option.
+    chmod "$(stat -c %a "$ROOT$target")" "$view" && chown "$(stat -c %u:%g "$ROOT$target")" "$view" &&
+        chcon "$(stat -c %C "$ROOT$target")" "$view" || return 1
+    "$TOOL" add_open_redirect "$target" "${view#"$ROOT"}" 3
+}
+empty_view() {
+    local view
+    view="$REDIRECTS/$(printf '%s' "$1" | sha256sum | cut -c1-64)"
+    : > "$view" && redirect "$1" "$view"
+}
+redirects() {
+    local boot path rc=0
+    feature OPEN_REDIRECT || { say 'OPEN_REDIRECT fehlt im Kernel.'; return 65; }
+    boot=$(boot_id) && mkdir -p "$REDIRECTS" || return 1
+    # Rules stay registered until the next start and must not be added twice.
+    [ "$(cat "$REDIRECTS/boot" 2>/dev/null)" != "$boot" ] || return 0
+    printf '%s\n' "$boot" > "$REDIRECTS/boot" || return 1
+    if get_option spoof_hosts; then
+        printf '127.0.0.1       localhost\n::1             ip6-localhost\n\n' > "$REDIRECTS/hosts" &&
+            redirect /system/etc/hosts "$REDIRECTS/hosts" || rc=$?
+    fi
+    if get_option spoof_libstagefright; then empty_view /system/lib64/libstagefright.so || rc=$?; fi
+    if get_option hide_lineage_strings; then
+        for path in /system /system_ext /vendor /product; do
+            [ ! -d "$ROOT$path" ] || find "$ROOT$path" -type f \( -iname '*sepolicy.cil' -o -iname '*file_contexts' -o -iname '*.rc' \)
+        done > "$PERSISTENT/brene-lineage.tmp.$$"
+        while IFS= read -r path; do
+            case "$path" in *.rc) grep -iq lineage "$path" || continue;; esac
+            empty_view "${path#"$ROOT"}" || rc=$?
+        done < "$PERSISTENT/brene-lineage.tmp.$$"
+        empty_view /system_ext/etc/permissions/Updater.xml || rc=$?
+    fi
+    return "$rc"
+}
+change_prop() {
+    local old
+    old=$(resetprop "$1") || return 1
+    [ -z "$old" ] || [ -z "$2" ] || [ "$old" = "$2" ] || resetprop -n "$1" "$2"
+}
+apply_now() {
+    local rc=0
+    if get_option hide_adb_socket; then
+        # The kernel resolves loop paths at each app start; the socket may follow later.
+        hide_path /dev/socket/adbd || rc=$?
+    fi
+    if get_option hide_vector_injection; then map_vector || rc=$?; fi
+    if get_option hide_all_apps_with_uid_10000_and_above; then filter_all_uids || rc=$?; fi
+    if get_option spoof_hosts || get_option spoof_libstagefright || get_option hide_lineage_strings; then redirects || rc=$?; fi
+    if get_option hide_oem_unlocking_toggle; then change_prop ro.oem_unlock_supported 0 || rc=$?; fi
+    if get_option sanitize_build_fingerprint; then
+        change_prop ro.build.fingerprint "$(resetprop ro.build.fingerprint | sed -e 's/userdebug/user/g' -e 's/test-keys/release-keys/g' -e 's/eng//g' -e 's/crdroid//g' -e 's/lineage//g' -e 's/evolution//g')" || rc=$?
+    fi
+    if get_option disable_child_process_restrictions; then resetprop -n persist.sys.fflag.override.settings_enable_monitor_phantom_procs false || rc=$?; fi
+    if get_option shrink_buffer_size; then logcat -G 64K && resetprop -n -p persist.logd.size 65536 || rc=$?; fi
+    if get_option hide_gapps; then hide_gapps || rc=$?; fi
+    if get_option filter_tmp_with_exceptions; then filter_folder tmp /data/local/tmp || rc=$?; fi
+    return "$rc"
+}
+storage_needed() {
+    get_option hide_ksu_directories || get_option filter_sdcard_with_exceptions || [ -s "$PERSISTENT/brene-paths-app-dirs" ]
+}
+apply_storage() {
+    local rc=0 dirs
+    if get_option hide_ksu_directories; then
+        printf '%s\n' me.weishu.kernelsu com.rifsxd.ksunext com.resukisu.resukisu com.resukisu.resukisu.dev com.sukisu.ultra com.sukisu.nova | hide_app_dirs || rc=$?
+    fi
+    if dirs=$(get_list app-dirs); then
+        printf '%s\n' "$dirs" | hide_app_dirs || rc=$?
+    else
+        say 'App-Liste ungültig.'; rc=65
+    fi
+    if get_option filter_sdcard_with_exceptions; then filter_folder sdcard /storage/emulated/0 || rc=$?; fi
+    return "$rc"
+}
+selected() {
+    local key
+    for key in $KEYS; do get_option "$key" && return 0; done
+    [ -s "$PERSISTENT/brene-paths-app-dirs" ]
+}
+restore() (
+    # No selection: leave the kernel and every file untouched.
+    selected || exit 0
+    allowed || exit 65
+    rc=0
+    ( locked; apply_now ) || rc=$?
+    if storage_needed; then
+        # The lock is free while waiting, so saving works before the first unlock.
+        if wait_storage && allowed; then ( locked; apply_storage ) || rc=$?; else rc=66; fi
+    fi
+    ( locked; printf '%s %s\n' "$(boot_id)" "$rc" > "$RESULT.tmp.$$" && mv -f "$RESULT.tmp.$$" "$RESULT" )
+    exit "$rc"
+)
+case "${1:-}" in
+    status) [ "$#" = 1 ] || exit 64;status;;
+    set) shift;set_option "$@";;
+    paths-set) shift;set_list "$@";;
+    hash-set) shift;set_hash "$@";;
+    early) [ "$#" = 1 ] || exit 64;early;;
+    restore) [ "$#" = 1 ] || exit 64;restore;;
+    *) echo 'Usage: resusfs-brene status | set KEY true|false | paths-set tmp|sdcard|app-dirs LIST | hash-set HASH | early | restore' >&2;exit 64;;
+esac

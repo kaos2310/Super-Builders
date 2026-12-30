@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preserve ReSuSFS r2 and add the native SUS_PATH UID allowlist for Nova."""
+"""Preserve ReSuSFS r2; add the native SUS_PATH UID allowlist and BRENE 0.0.79 functions."""
 from pathlib import Path
 import argparse
 import contextlib
@@ -14,7 +14,10 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+from brene79.apply import BRENE_SHA256
 from ci.versions import official_nova_repository
+
+PATH_LISTS = HERE.parent / 'brene77/path-lists.mjs'
 
 
 def sha(data):
@@ -76,8 +79,12 @@ def package(helpers, plan, runtime_helper, susfs_tool, output):
     files.pop('SHA256SUMS')
     files['bin/resusfs-path-filter'] = (HERE / 'resusfs-path-filter').read_bytes()
     files['webroot/assets/resusfs-path-filter.mjs'] = (HERE / 'resusfs-path-filter.mjs').read_bytes()
+    files['bin/resusfs-brene'] = (HERE / 'resusfs-brene').read_bytes()
+    files['webroot/assets/resusfs-brene.mjs'] = (HERE / 'resusfs-brene.mjs').read_bytes()
+    files['webroot/assets/resusfs-path-lists.mjs'] = PATH_LISTS.read_bytes()
     html = files['webroot/index.html'].decode()
-    html = once(html, '</head>', '  <script type="module" src="./assets/resusfs-path-filter.mjs?r=3"></script>\n</head>')
+    html = once(html, '</head>', '  <script type="module" src="./assets/resusfs-path-filter.mjs?r=4"></script>\n'
+                '  <script type="module" src="./assets/resusfs-brene.mjs?r=4"></script>\n</head>')
     if new_design:
         style = (HERE / 'resusfs-3d.css').read_bytes()
         files['webroot/assets/resusfs-3d.css'] = style
@@ -87,20 +94,27 @@ def package(helpers, plan, runtime_helper, susfs_tool, output):
     boot = once(boot, 'sh "$MODDIR/bin/resusfs-control" restore priority',
                 'sh "$MODDIR/bin/resusfs-control" restore priority\n'
                 'sh "$MODDIR/bin/resusfs-path-filter" restore')
+    # Last step, in the background: it may wait for the first unlock.
+    boot = once(boot, '--run-bootcompleted-scripts\n',
+                '--run-bootcompleted-scripts\n\n'
+                'sh "$MODDIR/bin/resusfs-brene" restore > "$PERSISTENT_DIR/brene.log" 2>&1 &\n')
     files['boot-completed.sh'] = boot.encode()
+    early = files['post-fs-data.sh'].decode()
+    files['post-fs-data.sh'] = once(early, 'load_susfs_lkm\n',
+                                    'load_susfs_lkm\n\nsh "$MODDIR/bin/resusfs-brene" early\n').encode()
     version_suffix = '.3d' if new_design else ''
-    version_code = 2026120601 if new_design else 2026112001
+    version_code = 2026123001 if new_design else 2026112002
     files['module.prop'] = (
         'id=ReSuSFS\nname=ReSuSFS\n'
-        f'version=v26.10.23.kaoslab.susfs240.runtime1.r3.nova{code}{version_suffix}\n'
+        f'version=v26.10.23.kaoslab.susfs240.runtime1.r4.brene79.nova{code}{version_suffix}\n'
         f'versionCode={version_code}\n'
         'author=ahmed-alnassif; KAOSLAB integration\n'
-        'description=Original ReSuSFS + optional Runtime, Priority UID and native SUS_PATH UID allowlist; Nova source pair.\n'
+        'description=Original ReSuSFS + optional Runtime, Priority UID and native SUS_PATH UID allowlist, BRENE 0.0.79 functions; Nova source pair.\n'
     ).encode()
     files['README-KAOSLAB-NOVA.md'] = (HERE / 'README.md').read_bytes()
     manifest = json.loads(files['build-manifest.json'])
     manifest.update({
-        'revision': 'r3', 'sukisu_family': 'nova', 'sukisu_repository': plan['sukisu_repository'],
+        'revision': 'r4', 'brene_version': '0.0.79', 'sukisu_family': 'nova', 'sukisu_repository': plan['sukisu_repository'],
         'sukisu_code': code, 'sukisu_count': plan['sukisu_count'],
         'sukisu_source_pin': plan['sukisu_commit'], 'susfs_source_pin': plan['susfs_commit'],
         'target_profile': plan.get('profile', plan.get('target_profile')),
@@ -108,9 +122,16 @@ def package(helpers, plan, runtime_helper, susfs_tool, output):
         'existing_config_overwritten': False, 'owner_transferred': False,
         'global_cli_replaced': False, 'device_installation_tested': False,
         'nova_code_reset_does_not_reset_user_config': True,
-        'r3_packager_sources_sha256': {
+        'packager_sources_sha256': {
             name: sha((HERE / name).read_bytes())
-            for name in ('package.py', 'resusfs-path-filter', 'resusfs-path-filter.mjs', 'README.md')
+            for name in ('package.py', 'resusfs-path-filter', 'resusfs-path-filter.mjs', 'resusfs-brene',
+                         'resusfs-brene.mjs', 'README.md')
+        },
+        'brene_functions': {
+            'control': 'bin/resusfs-brene', 'upstream_archive_sha256': BRENE_SHA256,
+            'new_switches_default_enabled': False, 'saving_changes_running_kernel': False,
+            'application': 'post-fs-data for the boot hash, otherwise boot-completed',
+            'standalone_brene_hooks_installed': False, 'device_tested': False,
         },
         'sus_path_uid_filter': {
             'command': 'set_sus_path_uid_filter', 'kernel_command_hex': '0x55554',
@@ -127,7 +148,7 @@ def package(helpers, plan, runtime_helper, susfs_tool, output):
     if new_design:
         manifest.update(module_design=plan['module_design'], module_design_sha256=sha(style),
                         sukisu_repository_url=plan['sukisu_repository_url'])
-    allowed_changes = {'webroot/index.html', 'boot-completed.sh', 'module.prop', 'build-manifest.json'}
+    allowed_changes = {'webroot/index.html', 'boot-completed.sh', 'post-fs-data.sh', 'module.prop', 'build-manifest.json'}
     changed_existing = {name for name, data in before.items() if name != 'SHA256SUMS' and files.get(name) != data}
     if changed_existing - allowed_changes:
         raise ValueError('An unreviewed existing r2 file changed: ' + str(changed_existing))
@@ -135,8 +156,8 @@ def package(helpers, plan, runtime_helper, susfs_tool, output):
         name: sha(data) for name, data in before.items()
         if name != 'build-manifest.json' and files.get(name) == data
     }
-    manifest['r3_changed_existing_r2_files'] = sorted(changed_existing | {'build-manifest.json'})
-    manifest['r3_added_files'] = sorted(set(files) - set(before))
+    manifest['changed_existing_r2_files'] = sorted(changed_existing | {'build-manifest.json'})
+    manifest['added_files'] = sorted(set(files) - set(before))
     with zipfile.ZipFile(legacy_path / 'module-base.zip') as archive:
         original = {item.filename: archive.read(item) for item in archive.infolist() if not item.is_dir()}
     # Manifest excludes itself from its recursive file maps. SHA256SUMS covers it.
@@ -148,11 +169,11 @@ def package(helpers, plan, runtime_helper, susfs_tool, output):
     files['build-manifest.json'] = (json.dumps(manifest, indent=2) + '\n').encode()
     files['SHA256SUMS'] = ''.join(sha(data) + '  ' + name + '\n' for name, data in sorted(files.items())).encode()
     design_suffix = '-3D' if new_design else ''
-    name = f'ReSuSFS-v26.10.23-KAOSLAB-SUSFS2.4.0-Runtime1-r3-Nova{code}{design_suffix}-arm64.zip'
+    name = f'ReSuSFS-v26.10.23-KAOSLAB-SUSFS2.4.0-Runtime1-r4-BRENE79-Nova{code}{design_suffix}-arm64.zip'
     target = output / name
     with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for member, data in sorted(files.items()):
-            info = zipfile.ZipInfo(member, (2026, 11, 20, 0, 0, 0))
+            info = zipfile.ZipInfo(member, (2026, 12, 30, 0, 0, 0))
             info.create_system = 3
             mode = 0o100755 if member.startswith('bin/') or member.endswith('.sh') or member.endswith('update-binary') else 0o100644
             info.external_attr = mode << 16

@@ -147,7 +147,7 @@ class ArchiveTests(unittest.TestCase):
             digest, name = line.split('  ', 1)
             self.assertEqual(hashlib.sha256(self.files[name]).hexdigest(), digest, name)
         manifest = json.loads(self.files['build-manifest.json'])
-        self.assertEqual(manifest['revision'], 'r3')
+        self.assertEqual(manifest['revision'], 'r4')
         self.assertTrue(manifest['original_ui_preserved'])
         self.assertTrue(manifest['runtime_ui_is_separate_addition'])
         self.assertFalse(manifest['existing_config_overwritten'])
@@ -166,7 +166,7 @@ class ArchiveTests(unittest.TestCase):
             if name.startswith(('webroot/', 'default/')) and name != 'webroot/index.html':
                 self.assertEqual(self.files[name], data, name)
         self.assertIn(b'resusfs-runtime.mjs?r=2', self.files['webroot/index.html'])
-        self.assertIn(b'resusfs-path-filter.mjs?r=3', self.files['webroot/index.html'])
+        self.assertIn(b'resusfs-path-filter.mjs?r=4', self.files['webroot/index.html'])
         self.assertIn(b'resusfs-control" restore priority', self.files['boot-completed.sh'])
         self.assertIn(b'resusfs-path-filter" restore', self.files['boot-completed.sh'])
 

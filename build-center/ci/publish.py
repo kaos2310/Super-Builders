@@ -7,12 +7,14 @@ import os
 import subprocess
 import shutil
 import sys
+import tempfile
 import zipfile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from center_core import request, checked_file
 from ci.versions import official_nova_repository
 from brene77.package import upgrade as upgrade_brene77
+from brene79.package import upgrade as upgrade_brene79
 
 
 # Exact reviewed input identities; refreshed source pins require a new review.
@@ -200,8 +202,8 @@ def checked_resusfs(path,plan):
         manifest=_json(archive,'build-manifest.json')
         _nova_identity(manifest,plan,'sukisu_code','sukisu_source_pin')
         _verify_design(archive,manifest,plan,'resusfs/resusfs-3d.css','resusfs-3d.css')
-        if manifest.get('module_id')!='ReSuSFS' or manifest.get('revision')!='r3':
-            raise RuntimeError('Matching complete ReSuSFS r3 required')
+        if manifest.get('module_id')!='ReSuSFS' or manifest.get('revision')!='r4':
+            raise RuntimeError('Matching complete ReSuSFS r4 required')
         if manifest.get('target_profile')!=plan.get('profile'):
             raise RuntimeError('ReSuSFS firmware profile mismatch')
         for key in ('original_ui_preserved','runtime_ui_is_separate_addition'):
@@ -209,12 +211,19 @@ def checked_resusfs(path,plan):
         for key in ('existing_config_overwritten','owner_transferred','global_cli_replaced'):
             if manifest.get(key) is not False:raise RuntimeError('ReSuSFS persistence/ownership requirement failed: '+key)
         required={'ReSuSFS.sh','bin/resusfs-control','bin/resusfs-susfs','bin/resusfs-path-filter',
-                  'webroot/index.html','webroot/assets/resusfs-runtime.mjs','webroot/assets/resusfs-path-filter.mjs'}
+                  'webroot/index.html','webroot/assets/resusfs-runtime.mjs','webroot/assets/resusfs-path-filter.mjs',
+                  'bin/resusfs-brene','webroot/assets/resusfs-brene.mjs','webroot/assets/resusfs-path-lists.mjs'}
         if not required<=names:raise RuntimeError('Complete ReSuSFS classic/additive controls missing')
         _private_cli(archive,manifest,plan,'susfs_tool_sha256')
         _elf(archive,'bin/susfs-runtime',manifest.get('runtime_helper_sha256'))
         _preserved(archive,manifest.get('unchanged_files_sha256'),REVIEWED_RESUSFS_UI)
         _preserved(archive,manifest.get('preserved_r2_files_sha256'),REVIEWED_RESUSFS_CONTROLS)
+        brene=manifest.get('brene_functions',{})
+        if (manifest.get('brene_version')!='0.0.79' or not isinstance(brene,dict) or
+            brene.get('new_switches_default_enabled') is not False or brene.get('saving_changes_running_kernel') is not False or
+            b'resusfs-brene" restore' not in _read(archive,'boot-completed.sh') or
+            b'resusfs-brene" early' not in _read(archive,'post-fs-data.sh')):
+            raise RuntimeError('ReSuSFS BRENE 0.0.79 functions missing or enabled by default')
         feature=manifest.get('sus_path_uid_filter',{})
         if (not isinstance(feature,dict) or feature.get('source_pin')!=plan['susfs_commit'] or
             feature.get('command')!='set_sus_path_uid_filter' or feature.get('kernel_command_hex')!='0x55554' or
@@ -264,7 +273,9 @@ def main():
     guards=list(Path('guard6-files').rglob('ZeroMount-Guard6.13-BRENE76-*.zip'))
     if len(guards)!=1:raise RuntimeError('Expected exactly one complete matching Guard6.13/BRENE76 module')
     checked_guard6(guards[0],plan)
-    guard77=upgrade_brene77(guards[0],Path(os.environ['BRENE77_ARCHIVE']),root,plan,{
+    brene77=Path(os.environ['BRENE77_ARCHIVE'])
+    staged=tempfile.TemporaryDirectory(prefix='brene77-')
+    guard77=upgrade_brene77(guards[0],brene77,staged.name,plan,{
         'archive':kernel.name,
         'archive_sha256':_sha(kernel.read_bytes()),
         'image_sha256':firmware['image_sha256'],
@@ -275,6 +286,8 @@ def main():
         'susfs_source_pin':plan['susfs_commit'],
         'runtime_protocol':runtime['protocol'],
     })
+    guard79=upgrade_brene79(guard77,brene77,Path(os.environ['BRENE79_ARCHIVE']),root,plan)
+    staged.cleanup()
     source=request(plan['susfs_source_url'],binary=True)
     source_name=f"SuSFS-{plan['susfs_version']}-{plan['susfs_commit'][:8]}-sources.zip"
     (root/source_name).write_bytes(source)
@@ -285,8 +298,8 @@ def main():
                 susfs_path_uid_filter_linked=True,
                 kernel_filename=kernel.name,kernel_sha256=hashlib.sha256(kernel.read_bytes()).hexdigest(),
                 resusfs_filename=modules[0].name,resusfs_sha256=hashlib.sha256(modules[0].read_bytes()).hexdigest(),
-                guard6_filename=guard77.name,guard6_sha256=_sha(guard77.read_bytes()),
-                brene_version='0.0.77',
+                guard6_filename=guard79.name,guard6_sha256=_sha(guard79.read_bytes()),
+                brene_version='0.0.79',
                 guard6_original_controls_preserved=True,guard6_runtime_menu_additive=True)
     (root/'build-plan.json').write_text(json.dumps(plan,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     notes=root/'RELEASE-NOTES.md'
@@ -295,11 +308,11 @@ def main():
         f"SukiSU commit: {plan['sukisu_commit']}\n\nSuSFS commit: {plan['susfs_commit']}\n\n"
         + (f"Requested source: official PR merge preview, {plan['sukisu_pull_request']}. This is a preview, not the main-branch version.\n\n" if plan.get('sukisu_source_kind') == 'official-pull-request-merge-preview' else '') +
         f"Kernel, ARM64 userspace and ZeroMount compatibility jobs passed. Samsung Strict KMI and DLKM CRC gates passed.\n\n"
-        "ZeroMount Guard6.13 includes BRENE 0.0.77, the matching private SuSFS CLI, the 3D WebUI and the original ownership controls. The ZIP records the exact kernel archive and Image hashes.\n\n"
+        "ZeroMount Guard6.13 includes the BRENE 0.0.79 functions, the matching private SuSFS CLI, the 3D WebUI and the original ownership controls. The ZIP records the exact kernel archive and Image hashes.\n\n"
         "ZeroMount prop-watch dispatches to the native core. CI exercises the public entry point and verifies that the former alias cannot recurse.\n\n"
         f"CI run: https://github.com/{plan['repository']}/actions/runs/{plan['run_id']}\n\n"
         f"Kernel correction: {plan['kernel_revision']}. Native and compat directory callbacks apply the existing runtime/owner-aware HIDDEN_NAME policy. Exact-C regression and packaged Image receipts are included.\n\n"
-        "The kernel ZIP is the actual AnyKernel3 flash package. SuSFS is integrated into this kernel. The ReSuSFS module contains the matching source-built official tool and retained module settings; the separate source ZIP is a source archive. Device boot and installation were not tested by CI.\n",encoding='utf-8')
+        "The kernel ZIP is the actual AnyKernel3 flash package. SuSFS is integrated into this kernel. The ReSuSFS module contains the matching source-built official tool retained module settings and the optional BRENE 0.0.79 functions; the separate source ZIP is a source archive. Device boot and installation were not tested by CI.\n",encoding='utf-8')
     sums=''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in sorted(root.iterdir()) if p.is_file() and p.name!='SHA256SUMS.txt')
     (root/'SHA256SUMS.txt').write_text(sums,encoding='utf-8')
     if artifact_only:

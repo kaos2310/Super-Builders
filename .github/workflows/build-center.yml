@@ -728,14 +728,16 @@ jobs:
         LEGACY="$HELPERS/resusfs-${{ needs.resolve.outputs.code }}-240"
         python3 -B .build-center/build-center/resusfs/test.py --legacy-dir "$LEGACY"
         node .build-center/build-center/resusfs/test.mjs "$LEGACY"
+        node .build-center/build-center/resusfs/test_brene.mjs "$LEGACY"
         python3 -B .build-center/build-center/resusfs/package.py --helpers "$HELPERS" --plan .build-center-plan.json --runtime-helper module-output/susfs-runtime --susfs-tool module-output/ksu_susfs --output module-output
         MODULE_ZIPS=(module-output/ReSuSFS-*.zip)
         test "${#MODULE_ZIPS[@]}" -eq 1
         test -f "${MODULE_ZIPS[0]}"
         python3 -B .build-center/build-center/resusfs/test.py --legacy-dir "$LEGACY" --zip "${MODULE_ZIPS[0]}"
+        python3 -B .build-center/build-center/resusfs/test_brene.py --legacy-dir "$LEGACY" --zip "${MODULE_ZIPS[0]}"
     - uses: actions/upload-artifact@v7
       with:
-        name: ReSuSFS-SUSFS2.4.0-Runtime1-r3-Nova${{ needs.resolve.outputs.code }}-ARM64
+        name: ReSuSFS-SUSFS2.4.0-Runtime1-r4-Nova${{ needs.resolve.outputs.code }}-ARM64
         path: module-output/
         if-no-files-found: error
         retention-days: 30
@@ -2637,17 +2639,25 @@ jobs:
         pattern: ZeroMount-Guard6.13-BRENE76-*
         path: guard6-files
         merge-multiple: true
-    - name: BRENE 0.0.77 integrieren und alle ZIPs prüfen
+    - name: BRENE 0.0.79 integrieren und alle ZIPs prüfen
       env:
         CENTER_ARTIFACT_ONLY: 'true'
         CENTER_PLAN: ${{ needs.resolve.outputs.plan }}
         BRENE77_ARCHIVE: ${{ runner.temp }}/BRENE-v0.0.77.zip
+        BRENE79_ARCHIVE: ${{ runner.temp }}/BRENE-v0.0.79.zip
       run: |
         set -euo pipefail
         curl --fail --location --retry 3 \
           'https://github.com/rrr333nnn333/BRENE/releases/download/v0.0.77/BRENE-v0.0.77.zip' \
           --output "$BRENE77_ARCHIVE"
+        curl --fail --location --retry 3 \
+          'https://github.com/rrr333nnn333/BRENE/releases/download/v0.0.79/BRENE-v0.0.79.zip' \
+          --output "$BRENE79_ARCHIVE"
         python3 build-center/ci/publish.py release-files
+        GUARD=(release-files/ZeroMount-Guard6.13-BRENE79-*.zip)
+        python3 -B build-center/brene79/test.py --zip "${GUARD[0]}"
+        unzip -q "${GUARD[0]}" 'webroot/*' -d "$RUNNER_TEMP/guard79"
+        node build-center/brene79/test.mjs "$RUNNER_TEMP/guard79/webroot/assets/brene79.mjs"
     - uses: actions/upload-artifact@v7
       with:
         name: EZL1-Nova35207-SuSFS240-3D-verified

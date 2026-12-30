@@ -1,0 +1,7 @@
+  <section aria-labelledby="boot-hash-heading">
+    <h2 id="boot-hash-heading">Verified-Boot-Hash</h2>
+    <p>Setzt <code>ro.boot.vbmeta.digest</code> früh beim Start auf den hier gespeicherten Wert. Trage den Hash deiner originalen, gesperrten Firmware ein. Ein leeres Feld lässt die Property unverändert. Die Hardware-Attestierung meldet weiterhin den echten Wert.</p>
+    <label for="boot-hash">64 Hex-Zeichen</label>
+    <input id="boot-hash" type="text" maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off" disabled style="width:100%;box-sizing:border-box">
+    <button id="boot-hash-save" type="button" disabled>Boot-Hash speichern</button>
+  </section>

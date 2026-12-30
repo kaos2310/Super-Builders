@@ -23,7 +23,7 @@ export function mount(container,doc=document,scope=globalThis,run=bridge) {
  });render();refresh();return{section,refresh};
 }
 export function integrate(doc=document,scope=globalThis,run=bridge) {
- const ensure=()=>{const opener=doc.getElementById('resusfs-runtime-open');if(opener&&opener.textContent!=='Runtime & UID-Filter →')opener.textContent='Runtime & UID-Filter →';const host=doc.getElementById('resusfs-runtime-panel');if(host&&!doc.getElementById('resusfs-path-filter-panel'))mount(host,doc,scope,run);};
+ const ensure=()=>{const opener=doc.getElementById('resusfs-runtime-open');if(opener&&opener.textContent!=='Runtime, UID-Filter & BRENE →')opener.textContent='Runtime, UID-Filter & BRENE →';const host=doc.getElementById('resusfs-runtime-panel');if(host&&!doc.getElementById('resusfs-path-filter-panel'))mount(host,doc,scope,run);};
  new MutationObserver(ensure).observe(doc.body,{childList:true,subtree:true});ensure();
 }
 if(typeof document!=='undefined')integrate();
