@@ -1,0 +1,80 @@
+name: EZL1 Nova 35207 / prepare kernel build
+on:
+  push:
+    branches: [codex/ezl1-nova35204-ezjb-base]
+    paths: [.github/workflows/ezl1-prepare.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  nova:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - name: Read Nova, KernelPatch and SUSFS heads without executing their code
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd "$RUNNER_TEMP"
+          for url in https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git \
+                     https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch.git https://git.nya.shirkneko.top:20003/shirkneko/SukiSU_KernelPatch_patch.git \
+                     https://gitlab.com/simonpunk/susfs4ksu.git; do
+            echo "== $url"; git ls-remote "$url" HEAD 'refs/heads/*' 2>&1 | grep -E 'HEAD|main|android14-6.1|fatal' | head -12
+          done
+          for url in https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git; do
+            git clone -q --no-checkout --single-branch --branch main "$url" nova && break
+          done
+          git -C nova remote -v | head -1
+          git -C nova rev-list --count HEAD
+          git -C nova log -8 --format='%H %cI %s'
+          git -C nova merge-base --is-ancestor 0635e35c6e6348f3be3502b1cadc56dfa9684ba5 HEAD && echo '0635e35c is contained in official main'
+          echo "since 0635e35c: $(git -C nova rev-list --count 0635e35c6e6348f3be3502b1cadc56dfa9684ba5..HEAD)"
+          git -C nova diff --stat 0635e35c6e6348f3be3502b1cadc56dfa9684ba5 HEAD | tail -40
+          git -C nova ls-tree HEAD external/ | head
+          git -C nova tag --points-at HEAD; git -C nova describe --tags HEAD || true
+          git -C nova bundle create nova.bundle 0635e35c6e6348f3be3502b1cadc56dfa9684ba5..HEAD
+          echo "BUNDLE-SHA256 $(git hash-object nova.bundle)"
+          base64 < nova.bundle | tr -d '\r\n' | fold -w 4000 | sed 's/^/BUNDLE|/'
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Install image readers and the pinned Samsung download client
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends lz4 zstd android-sdk-libsparse-utils erofs-utils e2fsprogs
+          work="$RUNNER_TEMP/ezl1"; mkdir -p "$work"; cd "$work"
+          curl -fsSL --retry 2 https://github.com/topjohnwu/samloader-rs/releases/download/3.0.0/samloader-v3.0.0-linux-x86_64.zip -o client.zip
+          echo 'da8517eaef5934df3717c76c6b4e383b269b145e1adece43674eb93097ab769e  client.zip' | sha256sum -c
+          unzip -q client.zip samloader
+          chmod 0755 samloader
+          test "$(df --output=avail -B1 "$RUNNER_TEMP" | tail -1)" -gt 55000000000
+      - name: Download exact firmware from Samsung FUS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ezl1"
+          version='S928BXXS6EZL1/S928BOXM6EZL1/S928BXXS6EZL1/S928BXXS6EZL1'
+          ./samloader download --model SM-S928B --region EUX --version "$version" --threads 4 --no-extract --out-file "$PWD/stock.zip"
+          df -h "$RUNNER_TEMP"
+      - name: Measure archives, images, stock config and module CRCs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ezl1"
+          python3 -I "$GITHUB_WORKSPACE/build-center/ci/firmware/tools/collect_evidence.py" --archive "$PWD/stock.zip" --work "$PWD/work" --output "$PWD/evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: EZL1-firmware-evidence
+          path: ${{ runner.temp }}/ezl1/evidence/
+          if-no-files-found: error
+          retention-days: 30
