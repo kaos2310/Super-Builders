@@ -36,7 +36,7 @@ class NovaPortTests(unittest.TestCase):
                 nova.validate(candidate)
 
     def test_full_patch_identity_and_native_selinux_retained(self):
-        data = (CI/'compat/nova-35204.patch').read_bytes()
+        data = (CI/'compat/nova-35207.patch').read_bytes()
         self.assertEqual(nova.sha(data), nova.COMPAT_NOVA)
         text = data.decode()
         self.assertEqual(text.count('+    case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:'), 1)

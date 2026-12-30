@@ -214,7 +214,7 @@ index 61253b8a12ee819dce61a02b0ca13d0f9c0040a7..d186d8ede1b1c84df6a6dff645cc9a93
  
  endmenu
 diff --git a/kernel/Makefile b/kernel/Makefile
-index 05888d7bf2178b82cc1ccbf27d8d1992e99bb6e0..208e7f0ed027f73728bc9282449f00e97ddcaea4 100644
+index afbe87d344d24540daafa3c8f8b031c8d92bf0da..6fc439d650deb673b93e25c1a2941e174bbc8b43 100644
 --- a/kernel/Makefile
 +++ b/kernel/Makefile
 @@ -36,4 +36,14 @@ format:

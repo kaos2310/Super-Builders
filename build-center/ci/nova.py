@@ -1,4 +1,4 @@
-"""Reviewed Nova 35204 adapter; retain the Samsung manual-hook profile.
+"""Reviewed Nova 35207 adapter; retain the Samsung manual-hook profile.
 
 This adapter is intentionally bound to one full-history source pin. It keeps
 Nova's native SELinux implementation and adds the newest SUS_PATH command to
@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 
-PIN = '0635e35c6e6348f3be3502b1cadc56dfa9684ba5'
+PIN = 'c8051be35821675e3ccda269f7743a3b840d1144'
 SOURCE_URL = 'https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git'
 TAG = 'v3.0.0-r1'
 SUSFS_PIN = '90bb1e355dce7658cdf45f5a4b3ee063458bba06'
@@ -21,9 +21,9 @@ SUSFS_BASE = 'a2165b6f875b73e2f87d3c6f12814efac8de061d'
 GKI_PATCH_BASE = '9104e6b85a0c5af7b347cb2d52aeb1ff0a3b8fcb72c126422e4ac8a04576b171'
 GKI_PATCH_TARGET = 'bb201a4f0194400f83667209845f9e70704a7ec30142fc5cd8baa84689d7fa20'
 GKI_BUILD_FILES = ('scripts/kallsyms.c', 'scripts/link-vmlinux.sh')
-CODE, COUNT = 35204, 4208
+CODE, COUNT = 35207, 4211
 COMPAT_BASE = '9defbe9f834aac26e70914f716a358ffae3c973e02bda2a39ca7d6c36f410b0b'
-COMPAT_NOVA = '1fd66deb7305798c8ba759e9f10538c5f7f65ce60148745a3fa1299eac3a4064'
+COMPAT_NOVA = 'cc6db3034407997175993e118a2e5af1eaa5f1d29ab8d76fdeec2bbc124b8297'
 CERT = '947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef'
 PREVIOUS_SUSFS_HEADER = 'b3de6f8bba7b0c2adf63e4fb9777ccb2dc2916790b8fd085e8723e60f6dec25d'
 SUSFS_SOURCE_HASHES = {
@@ -69,7 +69,7 @@ def prepare_nova_helpers(root, plan):
     helpers = Path(root)/'android14-6.1/build-helpers'
     compat = helpers/f'sukisu-{CODE}-susfs/compat.patch'
     current = sha(compat.read_bytes())
-    reviewed = Path(__file__).with_name('compat')/'nova-35204.patch'
+    reviewed = Path(__file__).with_name('compat')/'nova-35207.patch'
     if current not in (COMPAT_BASE, COMPAT_NOVA) or sha(reviewed.read_bytes()) != COMPAT_NOVA:
         raise RuntimeError('Nova compatibility patch requires exact reviewed pre/postimages')
     compat.write_bytes(reviewed.read_bytes())
@@ -163,7 +163,7 @@ def prepare_nova_helpers(root, plan):
 
 
 def prepare_nova_uapi(helpers):
-    """Nova 35204 has UAPI7: UID policy snapshots were added to UAPI6.
+    """Nova 35207 has UAPI7: UID policy snapshots were added to UAPI6.
 
     The audited helpers assert version 6. Move those assertions to 7 and
     require the added interface, so an older header is still rejected.

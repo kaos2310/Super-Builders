@@ -1,10 +1,10 @@
 name: SukiSU Build Center
-run-name: SukiSU Nova 35204 · EZL1 · ${{ inputs.request_id || 'Forgejo' }} · 3D WebUI
+run-name: SukiSU Nova 35207 · EZL1 · ${{ inputs.request_id || 'Forgejo' }} · 3D WebUI
 'on':
   workflow_dispatch:
     inputs:
       channel:
-        description: Geprüfter offizieller Forgejo-Stand Nova 35204
+        description: Geprüfter offizieller Forgejo-Stand Nova 35207
         type: choice
         options:
         - main
@@ -21,7 +21,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: build-center-${{ github.repository }}-s928b-ezl1-nova35204-${{ github.ref_name }}
+  group: build-center-${{ github.repository }}-s928b-ezl1-nova35207-${{ github.ref_name }}
   cancel-in-progress: false
 jobs:
   resolve:
@@ -48,7 +48,7 @@ jobs:
         set -euo pipefail
         python3 build-center/ci/forgejo.py "$RUNNER_TEMP/forgejo-nova"
         ARGS=(--channel "$CHANNEL" --forgejo-checkout "$RUNNER_TEMP/forgejo-nova")
-        ARGS+=(--expected-main-commit 0635e35c6e6348f3be3502b1cadc56dfa9684ba5 --expected-main-code 35204)
+        ARGS+=(--expected-main-commit c8051be35821675e3ccda269f7743a3b840d1144 --expected-main-code 35207)
         ARGS+=(--expected-susfs-commit 90bb1e355dce7658cdf45f5a4b3ee063458bba06)
         [[ "$FORCE" != true ]] || ARGS+=(--force)
         python3 build-center/ci/check_updates.py "${ARGS[@]}"
@@ -444,8 +444,8 @@ jobs:
     - name: Require the exact ${{ needs.resolve.outputs.code }} source pair
       run: |
         set -euo pipefail
-        test '${{ needs.resolve.outputs.pin }}' = 0635e35c6e6348f3be3502b1cadc56dfa9684ba5
-        test '${{ needs.resolve.outputs.code }}' = 35204
+        test '${{ needs.resolve.outputs.pin }}' = c8051be35821675e3ccda269f7743a3b840d1144
+        test '${{ needs.resolve.outputs.code }}' = 35207
     - name: Checkout verified Forgejo Nova source for userspace
       run: python3 .build-center/build-center/ci/forgejo.py sukisu
     - uses: dtolnay/rust-toolchain@stable
@@ -2650,7 +2650,7 @@ jobs:
         python3 build-center/ci/publish.py release-files
     - uses: actions/upload-artifact@v7
       with:
-        name: EZL1-Nova35204-SuSFS240-3D-verified
+        name: EZL1-Nova35207-SuSFS240-3D-verified
         path: release-files/
         if-no-files-found: error
         retention-days: 30
