@@ -116,6 +116,7 @@ def prepare_nova_helpers(root, plan):
                 '        policy_load_allowed=false;\n'
                 '        perm=false;')
     harness.write_text(text, encoding='utf-8', newline='\n')
+    prepare_nova_webview(session.parent)
     # The original release-only macro gate runs before the functional delta.
     # Afterwards verify the independently merged header, not the old header.
     bej = helpers/f'susfs-runtime-{CODE}/release240.py'
@@ -160,6 +161,33 @@ def prepare_nova_helpers(root, plan):
     elif new not in text:
         raise RuntimeError('Runtime Image evidence return changed')
     runtime.write_text(text, encoding='utf-8', newline='\n')
+
+
+def prepare_nova_webview(session):
+    """Nova 61ccef57 moved the umount rule and serialized pruning with UID policies.
+
+    Extract the moved function too, and require exactly one change/notify pair
+    when an entry is pruned and none while boot is incomplete.
+    """
+    test = session/'test.py'
+    text = once(test.read_text(encoding='utf-8'), '"POLICY":extract(policy,"ksu_uid_should_umount"),',
+                '"POLICY":"\\n".join(extract(policy,n) for n in '
+                '("uid_policy_should_umount","ksu_uid_should_umount")),')
+    test.write_text(text, encoding='utf-8', newline='\n')
+    host = session/'webview.c.in'
+    text = host.read_text(encoding='utf-8')
+    for old, new in (
+            ('static void smp_mb(void) {}\n',
+             'static void smp_mb(void) {}\n'
+             'static int ksu_uid_policy_mutex, policy_changes, policy_notifies;\n'
+             'static void ksu_uid_policy_changed(void) { policy_changes++; }\n'
+             'static void ksu_uid_policy_notify(void) { policy_notifies++; }\n'),
+            ('allow_list_count=3;pruned=0;', 'allow_list_count=3;pruned=0;policy_changes=policy_notifies=0;'),
+            ('CHECK(pruned==0);', 'CHECK(pruned==0 && policy_changes==0 && policy_notifies==0);'),
+            ('CHECK(pruned==1 && allow_list_count==2);',
+             'CHECK(pruned==1 && allow_list_count==2 && policy_changes==1 && policy_notifies==1);')):
+        text = once(text, old, new)
+    host.write_text(text, encoding='utf-8', newline='\n')
 
 
 def prepare_nova_uapi(helpers):
