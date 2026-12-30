@@ -36,7 +36,7 @@ jobs:
           git -C nova diff --stat 0635e35c6e6348f3be3502b1cadc56dfa9684ba5 HEAD | tail -40
           git -C nova ls-tree HEAD external/ | head
           git -C nova tag --points-at HEAD; git -C nova describe --tags HEAD || true
-          git -C nova bundle create nova.bundle 0635e35c6e6348f3be3502b1cadc56dfa9684ba5..HEAD
+          git -C nova bundle create ../nova.bundle 0635e35c6e6348f3be3502b1cadc56dfa9684ba5..HEAD
           echo "BUNDLE-SHA256 $(git hash-object nova.bundle)"
           base64 < nova.bundle | tr -d '\r\n' | fold -w 4000 | sed 's/^/BUNDLE|/'
   measure:
