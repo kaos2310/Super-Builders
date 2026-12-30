@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
@@ -35,3 +35,6 @@ jobs:
           git -C nova diff --stat 0635e35c6e6348f3be3502b1cadc56dfa9684ba5 HEAD | tail -40
           git -C nova ls-tree HEAD external/ | head
           git -C nova tag --points-at HEAD; git -C nova describe --tags HEAD || true
+          git -C nova bundle create "$RUNNER_TEMP/nova.bundle" 0635e35c6e6348f3be3502b1cadc56dfa9684ba5..HEAD
+          echo "BUNDLE-SHA256 $(sha256sum nova.bundle | cut -d' ' -f1)"
+          base64 -w 4000 nova.bundle | sed 's/^/BUNDLE|/'
